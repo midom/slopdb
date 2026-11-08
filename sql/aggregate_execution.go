@@ -337,21 +337,10 @@ func (s *Schema) streamAggregateScan(stmt *SelectStmt, info *TableInfo, exprCols
 		}
 	}
 	row := make(map[string]Value, len(needed))
+	// validateGrouping already resolved ordinals and output aliases using
+	// source-column precedence. Rebinding here can change a source column into
+	// a colliding projection (or even an aggregate) and alter group membership.
 	groupExprs := append([]Expression(nil), stmt.GroupBy...)
-	for i, expr := range groupExprs {
-		if lit, ok := expr.(*LiteralExpr); ok && !lit.BoundParameter && !lit.Value.Null && lit.Value.Type == ColInteger && lit.Value.Int > 0 && lit.Value.Int <= int64(len(exprCols)) {
-			groupExprs[i] = exprCols[lit.Value.Int-1].expr
-			continue
-		}
-		if ref, ok := expr.(*ColumnRefExpr); ok {
-			for _, ec := range exprCols {
-				if ref.Name == ec.name {
-					groupExprs[i] = ec.expr
-					break
-				}
-			}
-		}
-	}
 	groups := make(map[string]*aggregateGroup)
 	var order []*aggregateGroup
 	newGroup := func() *aggregateGroup {
@@ -421,6 +410,7 @@ func (s *Schema) streamAggregateScan(stmt *SelectStmt, info *TableInfo, exprCols
 	namesReady := false
 	var result []map[string]Value
 	scratch := make(map[string]Value, len(baseNames)+len(exprCols))
+	selected := make([]Value, len(exprCols))
 	emit := func(g *aggregateGroup) error {
 		defer closeAggregateDisks(g)
 		clear(scratch)
@@ -459,7 +449,7 @@ func (s *Schema) streamAggregateScan(stmt *SelectStmt, info *TableInfo, exprCols
 				return e, false, nil
 			})
 		}
-		for _, ec := range exprCols {
+		for i, ec := range exprCols {
 			expr, err := replace(ec.expr)
 			if err != nil {
 				return err
@@ -468,7 +458,10 @@ func (s *Schema) streamAggregateScan(stmt *SelectStmt, info *TableInfo, exprCols
 			if err != nil {
 				return err
 			}
-			g.base[ec.name] = v
+			selected[i] = v
+		}
+		for i, ec := range exprCols {
+			g.base[ec.name] = selected[i]
 		}
 		for i, o := range stmt.OrderBy {
 			if containsAggregate(o.Expr) {

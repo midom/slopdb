@@ -4765,8 +4765,14 @@ func (s *Schema) selectInto(stmt *SelectStmt, dst *ResultSet) (result *ResultSet
 	var duplicateProjection bool
 	rs.Columns, exprCols, duplicateProjection = s.selectProjection(stmt, info)
 	stmt.OrderBy = append([]OrderByClause(nil), stmt.OrderBy...)
-	if err := s.validateGrouping(stmt, info, rs.Columns); err != nil {
-		return nil, err
+	// A derived input's columns may only be known after it is materialized.
+	// Resolve grouping aliases then, so an unknown source column is not
+	// mistaken for a colliding output alias during this first pass.
+	groupingValidated := info != nil || stmt.FromExpr == nil
+	if groupingValidated {
+		if err := s.validateGrouping(stmt, info, rs.Columns); err != nil {
+			return nil, err
+		}
 	}
 	// A physical row already contains unaliased, unqualified column values.
 	// Keep that caller-owned decoded map through filtering/sorting, then prune
@@ -4882,8 +4888,13 @@ func (s *Schema) selectInto(stmt *SelectStmt, dst *ResultSet) (result *ResultSet
 				info = &TableInfo{Columns: subRS.Columns}
 			}
 
-			if !stmt.SelectAll {
+			if !stmt.SelectAll || !groupingValidated {
 				rs.Columns, exprCols, duplicateProjection = s.selectProjection(stmt, info)
+			}
+			if !groupingValidated {
+				if err := s.validateGrouping(stmt, info, rs.Columns); err != nil {
+					return nil, err
+				}
 			}
 			if err := s.validateQuery(stmt, info); err != nil {
 				return nil, err
@@ -5073,7 +5084,11 @@ func (s *Schema) selectInto(stmt *SelectStmt, dst *ResultSet) (result *ResultSet
 		}
 	}
 
-	if !windowed && len(exprCols) > 0 && !coveringProjection && !streamedGroups && !expressionsReady && !identityProjection {
+	hasAgg := hasAggregates(stmt)
+	hasGroupBy := len(stmt.GroupBy) > 0 || stmt.Having != nil
+	// Grouping and aggregate arguments consume source rows. Their output
+	// aliases are installed only when the group is finalized below.
+	if !windowed && !hasAgg && !hasGroupBy && len(exprCols) > 0 && !coveringProjection && !streamedGroups && !expressionsReady && !identityProjection {
 		for i := range rows {
 			original := make(map[string]Value)
 			for k, v := range rows[i] {
@@ -5092,9 +5107,6 @@ func (s *Schema) selectInto(stmt *SelectStmt, dst *ResultSet) (result *ResultSet
 		}
 
 	}
-	hasAgg := hasAggregates(stmt)
-	hasGroupBy := len(stmt.GroupBy) > 0 || stmt.Having != nil
-
 	if (hasAgg || hasGroupBy) && !streamedGroups {
 		var inputBytes int64
 		for _, row := range rows {
@@ -5317,6 +5329,7 @@ func (s *Schema) processGroups(stmt *SelectStmt, rows []map[string]Value, info *
 	}
 	var result []map[string]Value
 	var resultKeys [][]string
+	selected := make([]Value, len(exprCols))
 	for _, key := range order {
 		group := groups[key]
 		base := make(map[string]Value)
@@ -5329,7 +5342,7 @@ func (s *Schema) processGroups(stmt *SelectStmt, rows []map[string]Value, info *
 		if windowed {
 			originalWindowBase = copyRow(base)
 		}
-		for _, ec := range exprCols {
+		for i, ec := range exprCols {
 			if containsWindow(ec.expr) {
 				if err := s.preserveWindowAggregates(ec.expr, group, base); err != nil {
 					return nil, nil, err
@@ -5344,6 +5357,13 @@ func (s *Schema) processGroups(stmt *SelectStmt, rows []map[string]Value, info *
 			if err != nil {
 				return nil, nil, err
 			}
+			selected[i] = v
+		}
+		for i, ec := range exprCols {
+			if containsWindow(ec.expr) {
+				continue
+			}
+			v := selected[i]
 			base[ec.name] = v
 			if windowed {
 				base["\x00selected:"+ec.name] = v
@@ -7464,10 +7484,10 @@ func appendValueIdentity(buf []byte, v Value) []byte {
 	if v.Type == ColJSON {
 		v.Text = string(jsonSortKey(v.Text))
 	}
-	if v.Type == ColUnsigned && v.Uint <= math.MaxInt64 {
+	if !v.Null && v.Type == ColUnsigned && v.Uint <= math.MaxInt64 {
 		v = NewIntValue(int64(v.Uint))
 	}
-	if v.Type == ColDecimal {
+	if !v.Null && v.Type == ColDecimal {
 		n, scale, err := valueDecimal(v)
 		if err == nil {
 			for scale > 0 {
@@ -7484,12 +7504,24 @@ func appendValueIdentity(buf []byte, v Value) []byte {
 			} else if scale == 0 && n.Sign() >= 0 && n.BitLen() <= 64 {
 				v = NewUnsignedValue(n.Uint64())
 			} else {
-				v.Text = decimalText(n, scale)
+				// A fractional DECIMAL shares a REAL identity only when the
+				// binary float represents it exactly. In particular, 0.5 merges
+				// while DECIMAL 0.1 remains distinct from binary REAL 0.1.
+				rational := new(big.Rat).SetFrac(n, decimalPower(scale))
+				if real, exact := rational.Float64(); exact {
+					v = NewRealValue(real)
+				} else {
+					v.Text = decimalText(n, scale)
+				}
 			}
 		}
 	}
-	if !v.Null && v.Type == ColReal && v.Real >= math.MinInt64 && v.Real < 9223372036854775808.0 && v.Real == math.Trunc(v.Real) {
-		v = NewIntValue(int64(v.Real))
+	if !v.Null && v.Type == ColReal && v.Real == math.Trunc(v.Real) {
+		if v.Real >= math.MinInt64 && v.Real < 9223372036854775808.0 {
+			v = NewIntValue(int64(v.Real))
+		} else if v.Real >= 9223372036854775808.0 && v.Real < 18446744073709551616.0 {
+			v = NewUnsignedValue(uint64(v.Real))
+		}
 	}
 	return appendValue(buf, v)
 }

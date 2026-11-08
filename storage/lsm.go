@@ -1209,14 +1209,16 @@ func (l *LSMTree) replayWALFiles(dir string) error {
 		}
 		return number(walFiles[i]) < number(walFiles[j])
 	})
-	for _, wf := range walFiles {
+	for i, wf := range walFiles {
 		seq, err := l.replayOneWAL(dir, wf)
 		if seq > l.seqNum {
 			l.seqNum = seq
 		}
-		// A crash can leave only the final record incomplete. CRC errors are fatal.
-		if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-			return err
+		// Only the newest generation can contain a torn crash tail. An older
+		// incomplete WAL is corruption: keep all logs rather than checkpointing
+		// a state with missing acknowledged writes and retiring the evidence.
+		if err != nil && (!errors.Is(err, io.ErrUnexpectedEOF) || i != len(walFiles)-1) {
+			return fmt.Errorf("%s: %w", wf, err)
 		}
 	}
 

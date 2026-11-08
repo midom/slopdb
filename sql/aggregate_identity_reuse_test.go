@@ -27,6 +27,7 @@ func distinctIdentityValue(t testing.TB, kind, text string) Value {
 
 func TestAggregateDistinctNumericJSONAndNullIdentity(t *testing.T) {
 	values := []Value{NewNullValue(), NewIntValue(1), NewUnsignedValue(1), NewRealValue(1), distinctIdentityValue(t, "decimal", "1.000"), NewRealValue(math.Copysign(0, -1)), NewIntValue(0), distinctIdentityValue(t, "decimal", "0.00"), NewUnsignedValue(math.MaxUint64), distinctIdentityValue(t, "decimal", "18446744073709551615"), NewIntValue(math.MaxInt64), distinctIdentityValue(t, "decimal", "9223372036854775807"), NewTextValue("1"), NewBlobValue([]byte("1")), NewTextValue(""), NewBlobValue([]byte{}), distinctIdentityValue(t, "json", `{"b":2,"a":1}`), distinctIdentityValue(t, "json", `{"a":1,"b":2}`), distinctIdentityValue(t, "json", `1`), NewNullValue()}
+	values = append(values, NewRealValue(0.5), distinctIdentityValue(t, "decimal", "0.500"), NewRealValue(0.1), distinctIdentityValue(t, "decimal", "0.1"))
 	for _, mode := range []string{"nil-owner", "memory", "spill"} {
 		t.Run(mode, func(t *testing.T) {
 			var s *Schema
@@ -45,8 +46,8 @@ func TestAggregateDistinctNumericJSONAndNullIdentity(t *testing.T) {
 						t.Fatal(e)
 					}
 				}
-				if a.count != 10 {
-					t.Fatalf("round%d distinct=%d want10", repeat, a.count)
+				if a.count != 13 {
+					t.Fatalf("round%d distinct=%d want13", repeat, a.count)
 				}
 			}
 			if mode == "spill" && a.distinctDisk == nil {
