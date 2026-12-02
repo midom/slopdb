@@ -3,6 +3,7 @@ package mysqlserver
 import (
 	"bytes"
 	"compress/zlib"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 // responses continue the incoming outer sequence independently of inner frames.
 type compressedConn struct {
 	net.Conn
+	limit         int
 	readSequence  atomic.Uint32
 	writeSequence byte
 	incoming      []byte
@@ -24,7 +26,13 @@ type compressedConn struct {
 	encoded       bytes.Buffer
 }
 
-func newCompressedConn(conn net.Conn) *compressedConn { return &compressedConn{Conn: conn} }
+func newCompressedConn(conn net.Conn) *compressedConn {
+	return newCompressedConnWithLimit(conn, maxFrame)
+}
+
+func newCompressedConnWithLimit(conn net.Conn, limit int) *compressedConn {
+	return &compressedConn{Conn: conn, limit: limit}
+}
 func (c *compressedConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -44,8 +52,11 @@ func (c *compressedConn) Read(p []byte) (int, error) {
 		if size == 0 {
 			return 0, errMalformed
 		}
-		payload := make([]byte, size)
-		if _, err := io.ReadFull(c.Conn, payload); err != nil {
+		if c.limit > 0 && (size > c.limit || uncompressed > c.limit) {
+			return 0, errors.New("compressed MySQL packet exceeds configured limit")
+		}
+		payload, err := readAppendBounded(c.Conn, nil, size)
+		if err != nil {
 			return 0, err
 		}
 		if uncompressed == 0 {

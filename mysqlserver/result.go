@@ -346,6 +346,21 @@ func integerBits(v sql.Value) uint64 {
 	}
 	return uint64(v.Int)
 }
+func floatValue(v sql.Value) float64 {
+	switch v.Type {
+	case sql.ColReal:
+		return v.Real
+	case sql.ColInteger:
+		return float64(v.Int)
+	case sql.ColUnsigned:
+		return float64(v.Uint)
+	case sql.ColDecimal, sql.ColText:
+		f, _ := strconv.ParseFloat(v.Text, 64)
+		return f
+	default:
+		return v.Real
+	}
+}
 func valueBytes(v sql.Value) []byte {
 	switch v.Type {
 	case sql.ColInteger:
@@ -442,7 +457,7 @@ func (c *client) result(result *db.ExecResult, binaryRows bool) error {
 					p = append32(p, uint32(integerBits(v)))
 					continue
 				case typeFloat:
-					p = append32(p, math.Float32bits(float32(v.Real)))
+					p = append32(p, math.Float32bits(float32(floatValue(v))))
 					continue
 				case typeTimestamp, typeDatetime, typeDate:
 					p = appendTemporal(p, v.Text, wireType(col))
@@ -455,7 +470,7 @@ func (c *client) result(result *db.ExecResult, binaryRows bool) error {
 					p = append64(p, value)
 					continue
 				case typeDouble:
-					p = append64(p, math.Float64bits(v.Real))
+					p = append64(p, math.Float64bits(floatValue(v)))
 					continue
 				}
 			}

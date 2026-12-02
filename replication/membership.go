@@ -79,11 +79,13 @@ func (n *Node) Status() Status {
 	n.durability.publication.Unlock()
 	future := n.raftNode().GetConfiguration()
 	if e := future.Error(); e == nil {
+		n.fsmMu.Lock()
+		tree := n.database.ReplicationStorage()
 		for _, m := range future.Configuration().Servers {
 			member := Member{ID: string(m.ID), Address: string(m.Address), Suffrage: m.Suffrage.String()}
 			if member.ID == n.config.ID {
 				member.NonVoting, member.LogsOnly = n.config.NonVoting, n.config.LogsOnly
-			} else if data, found, err := n.database.ReplicationStorage().Get(peerKey(member.ID)); err == nil && found {
+			} else if data, found, err := tree.Get(peerKey(member.ID)); err == nil && found {
 				var p Peer
 				if json.Unmarshal(data, &p) == nil {
 					member.NonVoting, member.LogsOnly = p.NonVoting, p.LogsOnly
@@ -91,6 +93,7 @@ func (n *Node) Status() Status {
 			}
 			s.Members = append(s.Members, member)
 		}
+		n.fsmMu.Unlock()
 	} else {
 		s.Error = e.Error()
 	}
@@ -254,7 +257,7 @@ func (n *Node) Promote(ctx context.Context, id string) (resultErr error) {
 		if e = n.flushDurable(ctx, false); e != nil {
 			return e
 		}
-		certificate := n.currentCertificate()
+		certificate := n.currentPublishedCertificate()
 		if e = n.postJSON(ctx, p.Control, "/v1/durability/finalize", certificate, nil); e != nil {
 			return e
 		}

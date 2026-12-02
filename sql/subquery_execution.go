@@ -288,6 +288,12 @@ func (s *Schema) executeSubqueryMode(sub *SelectStmt, outer map[string]Value, ex
 	return rs, err
 }
 
+func (s *Schema) clearSelectMemoCaches() {
+	s.subqueryMemos = nil
+	s.existsMemos = nil
+	s.subquerySets = nil
+}
+
 func (s *Schema) clearSelectCaches() {
 	// Detach ownership before close, which otherwise prunes this slice while
 	// ranging it and could skip stores still open after errors/cancellation.
@@ -297,12 +303,11 @@ func (s *Schema) clearSelectCaches() {
 		disk.close()
 	}
 	clear(disks)
-	s.subqueryMemos = nil
-	s.existsMemos = nil
-	s.subquerySets = nil
+	s.clearSelectMemoCaches()
 	s.selectValues = nil
 	s.selectValueBytes = 0
 	s.likePatterns = nil
+	s.regexpPatterns = nil
 	s.mysqlRegexpPrograms = nil
 	s.fulltextQueries = nil
 	s.fulltextBindings = nil

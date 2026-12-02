@@ -177,14 +177,14 @@ type transactionVictimID struct {
 
 // The shard lock protects ownership; atomic transaction IDs allow checking
 // eligibility without reversing the transaction-control -> shard lock order.
-func (db *Database) hasPublicationVictimsLocked(shard *lockManager, publisher *sql.Schema, request sql.LockRequest, processed map[transactionVictimID]bool) bool {
+func (db *Database) hasPublicationVictimsLocked(root, shard *lockManager, publisher *sql.Schema, request sql.LockRequest, processed map[transactionVictimID]bool) bool {
 	if entry := shard.entry(request); entry != nil {
 		found := false
 		entry.eachOwner(func(owner *sql.Schema, exclusive bool) {
 			if owner == publisher || (!exclusive && !request.Exclusive) {
 				return
 			}
-			if raw, exists := db.locks.states.Load(owner); exists {
+			if raw, exists := root.states.Load(owner); exists {
 				id := raw.(*ownerLocks).transaction.id.Load()
 				if id != 0 && !processed[transactionVictimID{owner, id}] {
 					found = true
@@ -201,8 +201,8 @@ func (db *Database) hasPublicationVictimsLocked(shard *lockManager, publisher *s
 // selectPublicationVictims considers actual incompatible catalog owners, not
 // fairness waiters. Autocommit operations and transactions holding no catalog
 // lock are excluded.
-func (db *Database) selectPublicationVictims(publisher *sql.Schema, request sql.LockRequest) []abortVictim {
-	shard := db.locks.shards[db.locks.shardIndex(request.Resource)]
+func (db *Database) selectPublicationVictims(root *lockManager, publisher *sql.Schema, request sql.LockRequest) []abortVictim {
+	shard := root.shards[root.shardIndex(request.Resource)]
 	shard.mu.Lock()
 	var owners []*sql.Schema
 	if entry := shard.entry(request); entry != nil {
@@ -215,7 +215,7 @@ func (db *Database) selectPublicationVictims(publisher *sql.Schema, request sql.
 	shard.mu.Unlock()
 	var victims []abortVictim
 	for _, owner := range owners {
-		raw, exists := db.locks.states.Load(owner)
+		raw, exists := root.states.Load(owner)
 		if !exists {
 			continue
 		}
@@ -246,8 +246,8 @@ func (db *Database) selectPublicationVictims(publisher *sql.Schema, request sql.
 // abortPublicationBlockers runs while the publication waiter has released its
 // execution view. Cancel all selected active calls first, then acquire their
 // gates one at a time for idle-transaction rollback.
-func (db *Database) abortPublicationBlockers(ctx context.Context, publisher *sql.Schema, request sql.LockRequest, processed map[transactionVictimID]bool) error {
-	victims := db.selectPublicationVictims(publisher, request)
+func (db *Database) abortPublicationBlockers(ctx context.Context, root *lockManager, publisher *sql.Schema, request sql.LockRequest, processed map[transactionVictimID]bool) error {
+	victims := db.selectPublicationVictims(root, publisher, request)
 	victims = slices.DeleteFunc(victims, func(v abortVictim) bool { return processed[transactionVictimID{v.schema, v.id}] })
 	if len(victims) != 0 && db.onlineIndexHook != nil {
 		db.onlineIndexHook("abort-victims-selected")
@@ -258,7 +258,7 @@ func (db *Database) abortPublicationBlockers(ctx context.Context, publisher *sql
 	for _, victim := range victims {
 		c := &victim.state.transaction
 		c.mu.Lock()
-		shard := db.locks.shards[db.locks.shardIndex(request.Resource)]
+		shard := root.shards[root.shardIndex(request.Resource)]
 		shard.mu.Lock()
 		owns := false
 		if entry := shard.entry(request); entry != nil {

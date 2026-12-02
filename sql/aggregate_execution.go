@@ -115,7 +115,13 @@ func addAggregateValue(a *aggregateState, f *FuncCallExpr, v Value) error {
 			a.exactScale = max(a.exactScale, scale)
 		}
 		if a.exact != nil {
-			a.exact.Add(a.exact, valueRational(v))
+			if rat := valueRational(v); rat != nil {
+				a.exact.Add(a.exact, rat)
+			} else {
+				// Non-finite REAL (NaN/±Inf) transitions aggregate out of exact decimal arithmetic.
+				a.exact = nil
+				a.hasReal = true
+			}
 		}
 		a.total += toFloat(v)
 		if v.Type != ColInteger {
@@ -740,6 +746,9 @@ func (s *Schema) streamAggregateScan(stmt *SelectStmt, info *TableInfo, exprCols
 				for i, f := range functions {
 					if e := s.addAggregate(&current.states[i], f, rec.Row); e != nil {
 						return e
+					}
+					if budget := s.memoryBudget(); budget > 0 && current.states[i].partsBytes > budget {
+						return fmt.Errorf("query memory limit exceeded")
 					}
 				}
 				return nil

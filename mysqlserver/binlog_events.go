@@ -81,7 +81,10 @@ func binlogPreviousEvent(source string, previous uint64) binlogEvent {
 	}
 	return binlogEvent{kind: binlogPreviousGTIDs, data: data}
 }
-func binlogQueryEvent(schema, query string, timestamp uint32) binlogEvent {
+func binlogQueryEvent(schema, query string, timestamp uint32) (binlogEvent, error) {
+	if len(schema) > 255 {
+		return binlogEvent{}, fmt.Errorf("schema name %q exceeds MySQL binlog limit", schema)
+	}
 	p := make([]byte, 13)
 	p[8] = byte(len(schema))                                 // thread, execution time, schema length, error, status length
 	status := binary.LittleEndian.AppendUint64([]byte{1}, 0) // Q_SQL_MODE_CODE, standard MySQL quoting.
@@ -94,7 +97,7 @@ func binlogQueryEvent(schema, query string, timestamp uint32) binlogEvent {
 	p = append(p, schema...)
 	p = append(p, 0)
 	p = append(p, query...)
-	return binlogEvent{kind: binlogQuery, time: timestamp, data: p}
+	return binlogEvent{kind: binlogQuery, time: timestamp, data: p}, nil
 }
 func binlogIdentifier(name string) string { return "`" + strings.ReplaceAll(name, "`", "``") + "`" }
 func binlogTableName(table db.ChangeTable) string {
@@ -380,13 +383,21 @@ func binlogTransaction(source string, transaction db.ChangeTransaction) ([]binlo
 	}
 	for _, schema := range transaction.CreatedNamespaces {
 		if schema != "main" {
-			ddl = append(ddl, binlogQueryEvent("", "CREATE DATABASE "+binlogIdentifier(schema), timestamp))
+			ev, err := binlogQueryEvent("", "CREATE DATABASE "+binlogIdentifier(schema), timestamp)
+			if err != nil {
+				return nil, err
+			}
+			ddl = append(ddl, ev)
 		}
 	}
 	for _, change := range transaction.SchemaChanges {
 		if change.Before != nil && change.After == nil {
 			if !dropped[change.Before.Schema] {
-				ddl = append(ddl, binlogQueryEvent(change.Before.Schema, "DROP TABLE "+binlogTableName(*change.Before), timestamp))
+				ev, err := binlogQueryEvent(change.Before.Schema, "DROP TABLE "+binlogTableName(*change.Before), timestamp)
+				if err != nil {
+					return nil, err
+				}
+				ddl = append(ddl, ev)
 			}
 			continue
 		}
@@ -397,7 +408,11 @@ func binlogTransaction(source string, transaction db.ChangeTransaction) ([]binlo
 			if err != nil {
 				return nil, err
 			}
-			ddl = append(ddl, binlogQueryEvent(change.After.Schema, query, timestamp))
+			ev, err := binlogQueryEvent(change.After.Schema, query, timestamp)
+			if err != nil {
+				return nil, err
+			}
+			ddl = append(ddl, ev)
 			continue
 		}
 		if change.Before != nil && change.After != nil {
@@ -406,13 +421,21 @@ func binlogTransaction(source string, transaction db.ChangeTransaction) ([]binlo
 				return nil, err
 			}
 			for _, query := range queries {
-				ddl = append(ddl, binlogQueryEvent(change.After.Schema, query, timestamp))
+				ev, err := binlogQueryEvent(change.After.Schema, query, timestamp)
+				if err != nil {
+					return nil, err
+				}
+				ddl = append(ddl, ev)
 			}
 		}
 	}
 	for _, schema := range transaction.DroppedNamespaces {
 		if schema != "main" {
-			ddl = append(ddl, binlogQueryEvent("", "DROP DATABASE "+binlogIdentifier(schema), timestamp))
+			ev, err := binlogQueryEvent("", "DROP DATABASE "+binlogIdentifier(schema), timestamp)
+			if err != nil {
+				return nil, err
+			}
+			ddl = append(ddl, ev)
 		}
 	}
 	if len(ddl) > 1 || len(ddl) > 0 && len(changes) > 0 {
@@ -420,7 +443,11 @@ func binlogTransaction(source string, transaction db.ChangeTransaction) ([]binlo
 	}
 	singleDDL := len(ddl) == 1 && len(changes) == 0
 	if !singleDDL {
-		events = append(events, binlogQueryEvent("", "BEGIN", timestamp))
+		ev, err := binlogQueryEvent("", "BEGIN", timestamp)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, ev)
 	}
 	events = append(events, ddl...)
 	if len(ddl) == 0 {

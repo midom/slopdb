@@ -75,6 +75,9 @@ func (c *client) administration(query string) (*db.ExecResult, bool, error) {
 func (c *client) accountCommand(kind string, tokens []sql.Token) (*db.ExecResult, bool, error) {
 	c.server.accounts.writeMu.Lock()
 	defer c.server.accounts.writeMu.Unlock()
+	if err := c.server.refreshAccounts(c.ctx); err != nil {
+		return nil, true, err
+	}
 	if !c.hasPrivilege("*", "CREATE USER", false) {
 		return nil, true, accessDenied("CREATE USER")
 	}
@@ -184,6 +187,9 @@ func (c *client) accountCommand(kind string, tokens []sql.Token) (*db.ExecResult
 func (c *client) grantCommand(kind string, tokens []sql.Token) (*db.ExecResult, bool, error) {
 	c.server.accounts.writeMu.Lock()
 	defer c.server.accounts.writeMu.Unlock()
+	if err := c.server.refreshAccounts(c.ctx); err != nil {
+		return nil, true, err
+	}
 	on := -1
 	for i := 1; i < len(tokens); i++ {
 		if tokenWord(tokens, i, "ON") {
@@ -314,6 +320,9 @@ func (c *client) createDatabase(tokens []sql.Token) (*db.ExecResult, bool, error
 }
 
 func (c *client) showGrants(tokens []sql.Token) (*db.ExecResult, bool, error) {
+	if err := c.server.refreshAccounts(c.ctx); err != nil {
+		return nil, true, err
+	}
 	key := c.account
 	if len(tokens) > 2 {
 		if !tokenWord(tokens, 2, "FOR") {

@@ -48,6 +48,13 @@ func TestListenUnixReclaimsCrashSocket(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	info, e := os.Stat(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Fatalf("unix socket mode = %04o, want 0600", perm)
+	}
 	if e = next.Close(); e != nil {
 		t.Fatal(e)
 	}

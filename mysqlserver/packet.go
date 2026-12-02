@@ -16,6 +16,55 @@ const responseBatchBytes = 64 << 10
 
 var errMalformed = errors.New("malformed MySQL packet")
 
+// readAppendBounded reads exactly n bytes from r incrementally and appends them
+// to dst, avoiding eager full-size allocation before payload bytes arrive.
+func readAppendBounded(r io.Reader, dst []byte, n int) ([]byte, error) {
+	if n == 0 {
+		if dst == nil {
+			return make([]byte, 0), nil
+		}
+		return dst, nil
+	}
+	const initialChunk = 4096
+	if n <= initialChunk {
+		start := len(dst)
+		if cap(dst)-start < n {
+			grown := make([]byte, start+n)
+			copy(grown, dst)
+			dst = grown
+		} else {
+			dst = dst[:start+n]
+		}
+		if _, err := io.ReadFull(r, dst[start:]); err != nil {
+			return nil, err
+		}
+		return dst, nil
+	}
+	if dst == nil {
+		dst = make([]byte, 0, initialChunk)
+	}
+	var scratch [32 << 10]byte
+	rem := n
+	for rem > 0 {
+		chunk := len(scratch)
+		if chunk > rem {
+			chunk = rem
+		}
+		k, err := r.Read(scratch[:chunk])
+		if k > 0 {
+			dst = append(dst, scratch[:k]...)
+			rem -= k
+		}
+		if err != nil {
+			if err == io.EOF && rem > 0 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+	}
+	return dst, nil
+}
+
 // Each logical packet may span multiple 16 MiB frames, including a final
 // zero-length frame when its length is an exact multiple of maxFrame.
 func readPacket(r io.Reader, sequence byte, limit int) ([]byte, byte, error) {
@@ -33,9 +82,9 @@ func readPacket(r io.Reader, sequence byte, limit int) ([]byte, byte, error) {
 		if size > limit-len(data) {
 			return nil, sequence, errors.New("MySQL packet exceeds configured limit")
 		}
-		start := len(data)
-		data = append(data, make([]byte, size)...)
-		if _, err := io.ReadFull(r, data[start:]); err != nil {
+		var err error
+		data, err = readAppendBounded(r, data, size)
+		if err != nil {
 			return nil, sequence, err
 		}
 		if size < maxFrame {

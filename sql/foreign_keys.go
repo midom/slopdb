@@ -383,7 +383,7 @@ func (s *Schema) checkDropForeignIndex(idx *IndexInfo) error {
 			other = other || (col.Unique && len(columns) == 1 && columns[0] == col.Name)
 		}
 		for _, candidate := range s.indexes {
-			other = other || (candidate != idx && candidate.Table == idx.Table && candidate.IsUnique && candidateColumns(candidate.columnNames(), columns))
+			other = other || (candidate != idx && candidate.Table == idx.Table && candidate.IsUnique && !candidate.hasPrefixes() && candidateColumns(candidate.columnNames(), columns))
 		}
 		if !other {
 			return fmt.Errorf("cannot drop index %s: foreign key from %s", idx.Name, ref.table)

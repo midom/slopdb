@@ -54,7 +54,7 @@ func postgresMathFunctions() map[string]FunctionSpec {
 				if x == 0 || math.Abs(x) == 180 {
 					return NewRealValue(0), nil
 				}
-				if math.Abs(x) == 90 {
+				if math.Abs(x) == 90 || math.Abs(x) == 270 {
 					return NewNullValue(), fmt.Errorf("tangent is out of range")
 				}
 			case "COTD":
@@ -228,7 +228,7 @@ func postgresMathFunctions() map[string]FunctionSpec {
 		if v.Int < 0 {
 			return NewNullValue(), fmt.Errorf("factorial of negative number")
 		}
-		if v.Int > 100000 {
+		if v.Int > 1500 {
 			return NewNullValue(), fmt.Errorf("factorial result exceeds numeric limit")
 		}
 		n := big.NewInt(1)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // Backup copies the latest committed key/value state at one pinned MVCC
@@ -61,7 +62,7 @@ func (l *LSMTree) Backup(ctx context.Context, destination string) (err error) {
 	options.PageSize = 0
 	options.BlockSize = int(l.PageSize())
 	options.Dir = stage
-	options.DisableWAL = false
+	options.DisableWAL = true
 	options.DisableWALSync = false
 	options.ErrorIfExists = false
 	options.CreateIfNotExist = true
@@ -126,14 +127,20 @@ func (l *LSMTree) Backup(ctx context.Context, destination string) (err error) {
 		return err
 	}
 	// Serialize cooperating backup callers without exposing an empty destination.
-	// Go's directory rename also rejects an already existing destination.
+	// Using flock ensures crashes never leave a permanently blocking lock file.
 	lockPath := destination + ".slopdb-backup-lock"
-	reservation, reserveErr := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	reservation, reserveErr := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if reserveErr != nil {
 		return fmt.Errorf("reserve backup destination: %w", reserveErr)
 	}
-	_ = reservation.Close()
-	defer os.Remove(lockPath)
+	if flockErr := syscall.Flock(int(reservation.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); flockErr != nil {
+		_ = reservation.Close()
+		return fmt.Errorf("reserve backup destination: %w", flockErr)
+	}
+	defer func() {
+		_ = os.Remove(lockPath)
+		_ = reservation.Close()
+	}()
 	if _, statErr := os.Lstat(destination); statErr == nil {
 		return fmt.Errorf("backup destination already exists: %s", destination)
 	} else if !os.IsNotExist(statErr) {
@@ -179,6 +186,11 @@ func (l *LSMTree) CheckIntegrity(ctx context.Context) (report IntegrityReport, e
 			_ = t.reader.Close()
 		}
 	}()
+	type tableMeta struct {
+		number uint64
+		size   uint64
+	}
+	var metas []tableMeta
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
@@ -211,54 +223,70 @@ func (l *LSMTree) CheckIntegrity(ctx context.Context) (report IntegrityReport, e
 		l.mu.Unlock()
 		return report, fmt.Errorf("MANIFEST: live file metadata mismatch")
 	}
+	// Hold unlinks briefly while opening each live SSTable by path outside l.mu.
+	l.holdUnlinks()
+	unlinksHeld := true
+	defer func() {
+		if unlinksHeld {
+			l.releaseUnlinks()
+		}
+	}()
+	metas = make([]tableMeta, 0, fileCount)
 	for _, level := range l.levels {
 		for _, file := range level {
-			if err = ctx.Err(); err != nil {
-				l.mu.Unlock()
-				return report, err
-			}
-			name := fmt.Sprintf("%d.sst", file.Number)
-			reader, openErr := OpenSSTable(filepath.Join(l.dir, name))
-			if openErr != nil {
-				l.mu.Unlock()
-				return report, fmt.Errorf("SSTable %s: %w", name, openErr)
-			}
-			tables = append(tables, table{name, reader})
-			if reader.fileSize != file.FileSize {
-				l.mu.Unlock()
-				return report, fmt.Errorf("SSTable %s: size mismatch", name)
-			}
+			metas = append(metas, tableMeta{number: file.Number, size: file.FileSize})
 		}
 	}
 	l.mu.Unlock()
+	for _, file := range metas {
+		if err = ctx.Err(); err != nil {
+			return report, err
+		}
+		name := fmt.Sprintf("%d.sst", file.number)
+		reader, openErr := OpenSSTable(filepath.Join(l.dir, name))
+		if openErr != nil {
+			return report, fmt.Errorf("SSTable %s: %w", name, openErr)
+		}
+		tables = append(tables, table{name, reader})
+		if reader.fileSize != file.size {
+			return report, fmt.Errorf("SSTable %s: size mismatch", name)
+		}
+	}
+	l.releaseUnlinks()
+	unlinksHeld = false
 	for _, t := range tables {
 		report.Tables++
 		it := t.reader.newIterator(true, false, false)
-		defer it.Close()
 		var previous InternalKey
 		havePrevious := false
 		for it.Valid() {
 			if err = ctx.Err(); err != nil {
+				it.Close()
 				return report, err
 			}
 			key := it.Key()
 			if len(key.UserKey) == 0 {
+				it.Close()
 				return report, fmt.Errorf("SSTable %s: empty internal key", t.name)
 			}
 			if havePrevious && previous.Compare(key) >= 0 {
+				it.Close()
 				return report, fmt.Errorf("SSTable %s: internal keys out of order", t.name)
 			}
 			previous = InternalKey{UserKey: append([]byte{}, key.UserKey...), SeqNum: key.SeqNum, OpType: key.OpType}
 			havePrevious = true
-			if !NewBloomFilter(l.opt.BloomBitsKey).MayContain(t.reader.filterData, key.UserKey) {
+			if !bloomMayContain(t.reader.filterData, key.UserKey) {
+				it.Close()
 				return report, fmt.Errorf("SSTable %s: bloom filter false negative for key %q", t.name, key.UserKey)
 			}
 			report.Entries++
 			it.Next()
 		}
 		if err = it.Err(); err != nil {
+			it.Close()
 			return report, fmt.Errorf("SSTable %s: %w", t.name, err)
 		}
+		it.Close()
 	}
 	return report, nil
 }

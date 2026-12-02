@@ -246,9 +246,9 @@ func (db *Database) execAdmittedStatementsInto(ctx context.Context, stmts []sql.
 	var err error
 	var result *ExecResult
 	executor := &statementExecutor{schema: schema, parseOptions: schema.Dialect().ParseOptions(db.ParseOptions()), resultTarget: dst, selectTarget: selectTarget}
-	var lockDeadline time.Time
 	admitEach := hasReadBarrierSetting(stmts)
 	for _, stmt := range stmts {
+		var lockDeadline time.Time
 		sourceStatement := stmt
 		if stmt == nil {
 			continue
@@ -345,7 +345,7 @@ func (db *Database) execAdmittedStatementsInto(ctx context.Context, stmts []sql.
 					if reuse {
 						ctx = context.WithValue(ctx, reuseReadSnapshotKey{}, false)
 					}
-					if err != nil {
+					if err != nil && errors.Is(err, sql.ErrConflict) {
 						_ = schema.Rollback()
 					}
 				}
@@ -394,7 +394,10 @@ func (db *Database) execAdmittedStatementsInto(ctx context.Context, stmts []sql.
 				if lockDeadline.IsZero() {
 					lockDeadline = time.Now().Add(lockTimeout)
 				}
-				policy, _ := indexPublicationPolicy(ctx, schema, stmt)
+				var policy *time.Duration
+				if waiting.request.Exclusive {
+					policy, _ = indexPublicationPolicy(ctx, schema, stmt)
+				}
 				if err := db.waitForLockPolicy(ctx, schema, waiting.request, lockDeadline, policy); err != nil {
 					if errors.Is(err, ErrDeadlock) {
 						_ = schema.Rollback()

@@ -58,10 +58,56 @@ func (h *rawTableHeap) Pop() any {
 	return last
 }
 
+// hasLowerOverlapLocked reports whether any level strictly below destination
+// could contain keys overlapping inputs (including range-tombstone spans).
+// When false, tombstones at or below the oldest snapshot can be dropped safely.
+func (l *LSMTree) hasLowerOverlapLocked(destination int, inputs []*FileMetaData) bool {
+	if destination >= maxLevels-1 {
+		return false
+	}
+	var smallest, largest []byte
+	haveBounds := false
+	include := func(lo, hi []byte) {
+		if !haveBounds {
+			smallest, largest = lo, hi
+			haveBounds = true
+			return
+		}
+		if bytes.Compare(lo, smallest) < 0 {
+			smallest = lo
+		}
+		if bytes.Compare(hi, largest) > 0 {
+			largest = hi
+		}
+	}
+	for _, f := range inputs {
+		include(f.Smallest.UserKey, f.Largest.UserKey)
+		for _, rd := range f.rangeDeletes {
+			if len(rd.Value) > 0 && bytes.Compare(rd.Key.UserKey, rd.Value) < 0 {
+				include(rd.Key.UserKey, rd.Value)
+			}
+		}
+	}
+	if !haveBounds {
+		return false
+	}
+	for lv := destination + 1; lv < maxLevels; lv++ {
+		for _, f := range l.levels[lv] {
+			if f.hasRangeDeletes {
+				return true
+			}
+			if bytes.Compare(f.Largest.UserKey, smallest) >= 0 && bytes.Compare(f.Smallest.UserKey, largest) <= 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Merge sorted raw entries, including tombstones, with bounded output buffers.
 // The normal user iterator hides old versions and tombstones and cannot be used
 // here. The caller holds no storage mutex during reads, compression or file sync.
-func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level int) (output []*FileMetaData, err error) {
+func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level int, dropTombstones bool) (output []*FileMetaData, err error) {
 	var entries []*cacheEntry
 	var iterators []*SSTableIterator
 	defer func() {
@@ -79,12 +125,18 @@ func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level i
 		}
 	}()
 	var h rawTableHeap
+	var olderRanges []KeyValue
 	for _, f := range inputs {
 		entry, e := l.tableCache.acquire(f.Number)
 		if e != nil {
 			return output, e
 		}
 		entries = append(entries, entry)
+		for _, rd := range entry.reader.rangeDeletes {
+			if rd.Key.SeqNum <= oldest && len(rd.Value) > 0 && bytes.Compare(rd.Key.UserKey, rd.Value) < 0 {
+				olderRanges = append(olderRanges, rd)
+			}
+		}
 		it := entry.reader.newIterator(true, false, false)
 		iterators = append(iterators, it)
 		if e := it.Err(); e != nil {
@@ -93,6 +145,14 @@ func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level i
 		if it.Valid() {
 			h = append(h, it)
 		}
+	}
+	rangeDeletedAt := func(userKey []byte, seq uint64) bool {
+		for _, rd := range olderRanges {
+			if rd.Key.SeqNum > seq && bytes.Compare(userKey, rd.Key.UserKey) >= 0 && bytes.Compare(userKey, rd.Value) < 0 {
+				return true
+			}
+		}
+		return false
 	}
 	heap.Init(&h)
 	// File size stays bounded even in large levels. Never split a user key's
@@ -113,6 +173,8 @@ func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level i
 		return nil
 	}
 	var key []byte
+	var prevKey InternalKey
+	havePrev := false
 	below := false
 	for h.Len() > 0 {
 		it := h[0]
@@ -125,12 +187,26 @@ func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level i
 			}
 			key = kv.Key.UserKey
 			below = false
+			havePrev = false
 		}
-		if kv.Key.OpType == kTypeRangeDelete || kv.Key.SeqNum > oldest || !below {
-			chunk = append(chunk, kv)
-			size += int64(len(kv.Key.UserKey) + len(kv.Value) + 48)
-			if kv.Key.OpType != kTypeRangeDelete && kv.Key.SeqNum <= oldest {
+		duplicate := havePrev && prevKey.SeqNum == kv.Key.SeqNum && prevKey.OpType == kv.Key.OpType
+		if !duplicate {
+			prevKey = kv.Key
+			havePrev = true
+			if kv.Key.OpType == kTypeRangeDelete {
+				if !dropTombstones || kv.Key.SeqNum > oldest {
+					chunk = append(chunk, kv)
+					size += int64(len(kv.Key.UserKey) + len(kv.Value) + 48)
+				}
+			} else if kv.Key.SeqNum > oldest {
+				chunk = append(chunk, kv)
+				size += int64(len(kv.Key.UserKey) + len(kv.Value) + 48)
+			} else if !below {
 				below = true
+				if !rangeDeletedAt(kv.Key.UserKey, kv.Key.SeqNum) && (!dropTombstones || kv.Key.OpType != kTypeDelete) {
+					chunk = append(chunk, kv)
+					size += int64(len(kv.Key.UserKey) + len(kv.Value) + 48)
+				}
 			}
 		}
 		it.Next()
@@ -166,7 +242,7 @@ func (l *LSMTree) compactAllFilesToBottomLocked() error {
 	}
 	oldest := l.oldestSnapshotLocked()
 	l.mu.Unlock()
-	output, err := l.buildCompaction(inputs, oldest, maxLevels-1)
+	output, err := l.buildCompaction(inputs, oldest, maxLevels-1, true)
 	l.mu.Lock()
 	if err != nil {
 		return err

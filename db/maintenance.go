@@ -18,7 +18,7 @@ func (db *Database) BackupContext(ctx context.Context, destination string) error
 		return err
 	}
 	defer cancel()
-	session, err := db.NewSession()
+	session, err := db.newSessionContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -54,7 +54,7 @@ func (db *Database) CheckIntegrityContext(ctx context.Context) (report Integrity
 		return report, err
 	}
 	defer cancel()
-	session, err := db.NewSession()
+	session, err := db.newSessionContext(ctx)
 	if err != nil {
 		return report, err
 	}

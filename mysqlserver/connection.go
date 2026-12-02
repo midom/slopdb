@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"slopdb/db"
@@ -29,6 +30,7 @@ type client struct {
 	replicaUUID                      string
 	replicationHeartbeat             time.Duration
 	replicationChecksumNone          bool
+	streaming                        atomic.Bool
 	transport                        *sessionIOConn
 	server                           *Server
 	conn                             net.Conn
@@ -71,17 +73,87 @@ func (c *client) run() {
 	c.infilePackets = make(chan infilePacket)
 	defer c.closeStatements()
 	// A separate reader detects EOF even while SQL waits on another session's
-	// locks. It cancels execution immediately so disconnects release transactions.
+	// locks. A bounded command queue lets pipelined packets buffer without
+	// stalling EOF/COM_QUIT detection while a command is blocked.
 	type command struct {
 		data               []byte
 		sequence           byte
 		compressedSequence byte
 	}
-	commands := make(chan command)
+	const maxQueuedCommands = 64
+	maxQueueBytes := c.server.config.MaxPacketBytes
+	if maxQueueBytes < 64<<10 {
+		maxQueueBytes = 64 << 10
+	}
+	var queueMu sync.Mutex
+	var queued []command
+	queuedBytes := 0
+	queueClosed := false
+	queueChanged := make(chan struct{})
+	signalQueue := func() {
+		close(queueChanged)
+		queueChanged = make(chan struct{})
+	}
+	pushCommand := func(cmd command) bool {
+		for {
+			queueMu.Lock()
+			if queueClosed {
+				queueMu.Unlock()
+				return false
+			}
+			if len(queued) < maxQueuedCommands && (len(queued) == 0 || queuedBytes+len(cmd.data) <= maxQueueBytes) {
+				queued = append(queued, cmd)
+				queuedBytes += len(cmd.data)
+				signalQueue()
+				queueMu.Unlock()
+				return true
+			}
+			wait := queueChanged
+			queueMu.Unlock()
+			select {
+			case <-wait:
+			case <-c.ctx.Done():
+				return false
+			}
+		}
+	}
+	popCommand := func() (command, bool) {
+		for {
+			queueMu.Lock()
+			if len(queued) > 0 {
+				cmd := queued[0]
+				queued[0] = command{}
+				queued = queued[1:]
+				if len(queued) == 0 {
+					queued = queued[:0]
+				}
+				queuedBytes -= len(cmd.data)
+				signalQueue()
+				queueMu.Unlock()
+				return cmd, true
+			}
+			if queueClosed {
+				queueMu.Unlock()
+				return command{}, false
+			}
+			wait := queueChanged
+			queueMu.Unlock()
+			select {
+			case <-wait:
+			case <-c.ctx.Done():
+				return command{}, false
+			}
+		}
+	}
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		defer close(commands)
+		defer func() {
+			queueMu.Lock()
+			queueClosed = true
+			signalQueue()
+			queueMu.Unlock()
+		}()
 		defer close(c.infilePackets)
 		defer c.cancel()
 		defer c.conn.Close()
@@ -112,15 +184,17 @@ func (c *client) run() {
 			if err != nil {
 				return
 			}
+			if len(data) > 0 && data[0] == 1 && c.streaming.Load() {
+				c.cancel()
+				return
+			}
 			localCommand := c.isLocalCommand(data)
 			if localCommand {
 				if compressed, ok := c.conn.(*compressedConn); ok {
 					compressed.readSequence.Store(0)
 				}
 			}
-			select {
-			case commands <- command{data, next, compressedSequence}:
-			case <-c.ctx.Done():
+			if !pushCommand(command{data, next, compressedSequence}) {
 				return
 			}
 			if localCommand {
@@ -132,7 +206,11 @@ func (c *client) run() {
 		}
 	}()
 	defer func() { c.cancel(); _ = c.conn.Close(); <-readerDone }()
-	for cmd := range commands {
+	for {
+		cmd, ok := popCommand()
+		if !ok {
+			return
+		}
 		if c.ctx.Err() != nil {
 			return
 		}
@@ -241,29 +319,43 @@ func (c *client) dispatch(p []byte) error {
 		s.longErr = nil
 		return c.ok(nil)
 	case 31: // COM_RESET_CONNECTION rolls back pooled connection state.
+		if len(p) != 1 {
+			return c.writeError(errMalformed)
+		}
 		c.server.namedLocks.releaseOwner(c.id)
 		c.variables = defaultSessionVariables()
 		if c.transport != nil {
 			c.transport.configure(c.variables)
 		}
-		if len(p) != 1 {
-			return c.writeError(errMalformed)
-		}
-		if err := c.session.Close(); err != nil {
-			return c.writeError(err)
-		}
+		c.warningMu.Lock()
+		c.warnings = nil
+		c.warningTotal = 0
+		c.warningMu.Unlock()
+		c.binlogSkip = nil
+		c.replicaID = 0
+		c.replicaUUID = ""
+		c.replicationHeartbeat = 0
+		c.replicationChecksumNone = false
 		c.closeStatements()
+		if err := c.session.Close(); err != nil {
+			_ = c.writeError(err)
+			return err
+		}
+		c.session = nil
 		session, err := c.server.database.NewInspectionSession(c.ctx)
 		if err != nil {
-			return c.writeError(err)
+			_ = c.writeError(err)
+			return err
 		}
 		c.session = session
 		c.database = c.server.database
 		if err := enableMySQLSession(session); err != nil {
-			return c.writeError(err)
+			_ = c.writeError(err)
+			return err
 		}
 		if err := session.RegisterRootSchemaAlias(c.ctx, c.server.config.Database); err != nil {
-			return c.writeError(err)
+			_ = c.writeError(err)
+			return err
 		}
 		c.autocommit = true
 		c.selected = ""
@@ -288,6 +380,11 @@ func (c *client) query(query string, stmt *db.Stmt, args []any) (*db.ExecResult,
 	return c.queryInto(query, stmt, args, nil)
 }
 
+func needsAccountRefresh(query string) bool {
+	lower := strings.ToLower(query)
+	return strings.Contains(lower, "mysql.") || strings.Contains(lower, "user_privileges") || strings.Contains(lower, "schema_privileges")
+}
+
 func (c *client) queryInto(query string, stmt *db.Stmt, args []any, dst *db.ExecResult) (*db.ExecResult, error) {
 	previousQuery := c.activityQuery
 	c.activityQuery = query
@@ -310,6 +407,11 @@ func (c *client) queryInto(query string, stmt *db.Stmt, args []any, dst *db.Exec
 			return nil, &protocolError{1064, "42000", "exactly one SQL statement is required"}
 		}
 		local = sql.IsLocalInspectionStatement(statements[0], sql.DialectMySQL)
+	}
+	if needsAccountRefresh(query) {
+		if err := c.server.refreshAccounts(c.ctx); err != nil {
+			return nil, err
+		}
 	}
 	first := strings.ToUpper(sql.NewTokenizerWithOptions(query, c.parseOptions()).Next().Value)
 	if !c.autocommit && !c.session.InTransaction() && !local && first != "BEGIN" && first != "START" && first != "COMMIT" && first != "ROLLBACK" && first != "WAIT" {
@@ -379,7 +481,15 @@ func (c *client) controlRaw(query string) (*db.ExecResult, bool, error) {
 		return nil, true, c.switchDatabase(name)
 	}
 	if len(tokens) == 2 && word(0, "SHOW") && word(1, "DATABASES") {
-		return scalar("Database", sql.NewTextValue(c.server.config.Database)), true, nil
+		names := c.availableSchemas()
+		if len(names) == 0 {
+			return scalar("Database", sql.NewTextValue(c.server.config.Database)), true, nil
+		}
+		res := &db.ExecResult{Columns: []sql.ColumnDef{{Name: "Database", ColType: sql.ColText}}}
+		for _, name := range names {
+			res.Rows = append(res.Rows, map[string]sql.Value{"Database": sql.NewTextValue(name)})
+		}
+		return res, true, nil
 	}
 	if word(0, "SET") {
 		t := tokens[1:]

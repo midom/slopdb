@@ -94,6 +94,9 @@ func (c *Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 type pathDatabase struct {
 	database   *db.Database
 	references int
+	opening    bool
+	closing    bool
+	ready      chan struct{}
 }
 
 var paths = struct {
@@ -102,29 +105,62 @@ var paths = struct {
 }{engines: make(map[string]*pathDatabase)}
 
 func acquirePath(path string) (*db.Database, func() error, error) {
-	paths.Lock()
-	defer paths.Unlock()
-	entry := paths.engines[path]
-	if entry == nil {
+	var entry *pathDatabase
+	for {
+		paths.Lock()
+		existing := paths.engines[path]
+		if existing != nil {
+			if existing.opening || existing.closing {
+				wait := existing.ready
+				paths.Unlock()
+				<-wait
+				continue
+			}
+			existing.references++
+			entry = existing
+			paths.Unlock()
+			break
+		}
+		entry = &pathDatabase{opening: true, ready: make(chan struct{})}
+		paths.engines[path] = entry
+		paths.Unlock()
+
 		database, e := db.Open(path, nil)
+		paths.Lock()
+		entry.opening = false
 		if e != nil {
+			delete(paths.engines, path)
+			close(entry.ready)
+			paths.Unlock()
 			return nil, nil, e
 		}
-		entry = &pathDatabase{database: database}
-		paths.engines[path] = entry
+		entry.database = database
+		entry.references = 1
+		close(entry.ready)
+		paths.Unlock()
+		break
 	}
-	entry.references++
 	var once sync.Once
 	var closeErr error
 	release := func() error {
 		once.Do(func() {
 			paths.Lock()
-			defer paths.Unlock()
 			entry.references--
-			if entry.references == 0 {
-				delete(paths.engines, path)
-				closeErr = entry.database.Close()
+			if entry.references > 0 {
+				paths.Unlock()
+				return
 			}
+			entry.closing = true
+			entry.ready = make(chan struct{})
+			database := entry.database
+			paths.Unlock()
+
+			closeErr = database.Close()
+
+			paths.Lock()
+			delete(paths.engines, path)
+			close(entry.ready)
+			paths.Unlock()
 		})
 		return closeErr
 	}

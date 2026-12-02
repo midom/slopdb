@@ -187,7 +187,7 @@ func clientHost(conn net.Conn) string {
 }
 func (s *Server) authenticate(user, host string, salt, response []byte) (string, bool) {
 	if user == s.config.Username {
-		return accountKey(user, "%"), checkPassword(s.config.Password, salt, response)
+		return accountKey(user, "%"), checkPasswordHash(s.bootstrapPasswordHash, salt, response)
 	}
 	s.accounts.mu.Lock()
 	defer s.accounts.mu.Unlock()

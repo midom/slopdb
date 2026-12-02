@@ -1,6 +1,9 @@
 package db
 
-import "slopdb/sql"
+import (
+	"context"
+	"slopdb/sql"
+)
 
 // ParseOptions returns the native API input preference chosen at Open. Sessions
 // derive their own effective syntax from their selected SQL dialect. Neither
@@ -29,5 +32,7 @@ func (s *Session) effectiveParseOptions() sql.ParseOptions {
 func (s *Session) ParseOptions() sql.ParseOptions {
 	s.gate.Lock()
 	defer s.gate.Unlock()
+	_ = s.db.execution.RLockContextForReader(context.Background(), s.executionReader)
+	defer s.db.execution.RUnlockForReader(s.executionReader)
 	return s.effectiveParseOptions()
 }

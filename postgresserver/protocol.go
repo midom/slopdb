@@ -11,6 +11,39 @@ import (
 
 var errMalformed = errors.New("malformed PostgreSQL message")
 
+func readFullBounded(r io.Reader, n int) ([]byte, error) {
+	if n == 0 {
+		return make([]byte, 0), nil
+	}
+	const initialChunk = 4096
+	if n <= initialChunk {
+		body := make([]byte, n)
+		_, err := io.ReadFull(r, body)
+		return body, err
+	}
+	body := make([]byte, 0, initialChunk)
+	var scratch [32 << 10]byte
+	rem := n
+	for rem > 0 {
+		chunk := len(scratch)
+		if chunk > rem {
+			chunk = rem
+		}
+		k, err := r.Read(scratch[:chunk])
+		if k > 0 {
+			body = append(body, scratch[:k]...)
+			rem -= k
+		}
+		if err != nil {
+			if err == io.EOF && rem > 0 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+	}
+	return body, nil
+}
+
 func readBody(r io.Reader, limit int) ([]byte, error) {
 	var size [4]byte
 	if _, err := io.ReadFull(r, size[:]); err != nil {
@@ -20,9 +53,7 @@ func readBody(r io.Reader, limit int) ([]byte, error) {
 	if n < 4 || uint64(n-4) > uint64(limit) {
 		return nil, errMalformed
 	}
-	body := make([]byte, int(n-4))
-	_, err := io.ReadFull(r, body)
-	return body, err
+	return readFullBounded(r, int(n-4))
 }
 func writeAll(w io.Writer, data []byte) error {
 	for len(data) > 0 {

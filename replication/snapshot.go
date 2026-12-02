@@ -55,8 +55,31 @@ func (n *Node) Snapshot() (raft.FSMSnapshot, error) {
 	if n.recovering.Load() {
 		return nil, ErrRecovering
 	}
-	if n.async() && n.applied.Load() > n.durableIndex() {
+	appliedIdx := n.applied.Load()
+	appliedTerm := n.appliedTerm.Load()
+	// Hashicorp Raft skips dispatching LogNoop and LogBarrier to ApplyBatch,
+	// yet stamps them into SnapshotMeta.Index/Term. Advance the snapshot header
+	// across committed non-FSM entries so Checkpoint matches SnapshotMeta, and
+	// in async mode refuse to snapshot past an uncertified non-FSM entry.
+	if r := n.raftNode(); r != nil && n.store != nil {
+		commitIdx := r.CommitIndex()
+		for next := appliedIdx + 1; next <= commitIdx; next++ {
+			var entry raft.Log
+			if err := n.store.GetLog(next, &entry); err != nil {
+				break
+			}
+			if entry.Type != raft.LogNoop && entry.Type != raft.LogBarrier {
+				break
+			}
+			appliedIdx = entry.Index
+			appliedTerm = entry.Term
+		}
+	}
+	if n.async() && appliedIdx > n.durableIndex() {
 		return nil, fmt.Errorf("snapshot is ahead of the durable frontier")
+	}
+	if n.store != nil && appliedIdx > 0 {
+		n.store.recordSnapshotIndex(appliedIdx)
 	}
 	tree := n.database.ReplicationStorage()
 	n.generationMu.Lock()
@@ -64,7 +87,7 @@ func (n *Node) Snapshot() (raft.FSMSnapshot, error) {
 	n.generationMu.Unlock()
 	seq := tree.Snapshot()
 	it := tree.NewIteratorAt(seq)
-	return &stateSnapshot{node: n, tree: tree, seq: seq, iterator: it, header: snapshotHeader{Checkpoint: checkpoint{n.cluster, n.applied.Load(), n.appliedTerm.Load()}, PageSize: tree.PageSize(), Durability: n.config.Durability, Certificate: n.currentCertificate()}}, nil
+	return &stateSnapshot{node: n, tree: tree, seq: seq, iterator: it, header: snapshotHeader{Checkpoint: checkpoint{n.cluster, appliedIdx, appliedTerm}, PageSize: tree.PageSize(), Durability: n.config.Durability, Certificate: n.currentCertificate()}}, nil
 }
 func (s *stateSnapshot) Release() {
 	s.once.Do(func() { s.iterator.Close(); s.tree.ReleaseSnapshot(s.seq); s.node.releaseSnapshotTree(s.tree) })
@@ -321,6 +344,9 @@ func (n *Node) Restore(reader io.ReadCloser) (err error) {
 		return fmt.Errorf("snapshot is older than the applied prefix")
 	}
 	n.readyTerm.Store(0)
+	// Fence all read paths (leader, follower, durable) before draining SQL.
+	n.draining.Store(true)
+	defer n.draining.Store(false)
 	// Quiesce before taking fsmMu: an old SQL commit can be waiting on Apply.
 	if err = n.database.WithReplicaStopped(func() error { return nil }); err != nil {
 		n.fail(err)
@@ -333,32 +359,37 @@ func (n *Node) Restore(reader io.ReadCloser) (err error) {
 		return err
 	}
 	tree.SetReplicationHooks(n.hooks())
-	n.fsmMu.Lock()
-	if n.async() {
-		if err = n.store.installSnapshotAnchor(h.Checkpoint.Index, h.Certificate.Body.Hash); err == nil {
-			err = n.installCertificate(h.Certificate)
+	// Acquire WithReplicaStopped BEFORE fsmMu to maintain a single global lock
+	// order (draining -> WithReplicaStopped -> fsmMu) and prevent AB-BA deadlocks.
+	var old string
+	var oldTree *storage.LSMTree
+	var adopted bool
+	err = n.database.WithReplicaStopped(func() error {
+		n.fsmMu.Lock()
+		defer n.fsmMu.Unlock()
+		if n.async() {
+			if e := n.store.installSnapshotAnchor(h.Checkpoint.Index, h.Certificate.Body.Hash); e != nil {
+				return e
+			}
+			if e := n.installCertificate(h.Certificate); e != nil {
+				return e
+			}
+			n.advanceDurable(h.Certificate)
+			n.configurationIndex.Store(h.Certificate.Body.ConfigurationIndex)
 		}
-		if err != nil {
-			n.fsmMu.Unlock()
-			_ = tree.Close()
-			n.fail(err)
-			return err
+		old, oldTree = n.dataDirectory, n.database.ReplicationStorage()
+		replaceErr := n.database.ReplaceReplicaStorageLocked(tree, directory, func() error { return publishGeneration(n.config.Directory, directory) })
+		adopted = n.database.ReplicationStorage() == tree
+		if adopted {
+			n.dataDirectory = directory
+			n.publishPosition(h.Checkpoint.Index, h.Checkpoint.Term)
+			n.appliedTerm.Store(h.Checkpoint.Term)
+			n.applied.Store(h.Checkpoint.Index)
+			n.clearDurableViews()
+			n.captureDurableView(h.Checkpoint.Index, h.Checkpoint.Term, true)
 		}
-		n.advanceDurable(h.Certificate)
-		n.configurationIndex.Store(h.Certificate.Body.ConfigurationIndex)
-	}
-	old, oldTree := n.dataDirectory, n.database.ReplicationStorage()
-	err = n.database.ReplaceReplicaStorage(tree, directory, func() error { return publishGeneration(n.config.Directory, directory) })
-	adopted := n.database.ReplicationStorage() == tree
-	if adopted {
-		n.dataDirectory = directory
-		n.applied.Store(h.Checkpoint.Index)
-		n.appliedTerm.Store(h.Checkpoint.Term)
-		n.publishPosition(h.Checkpoint.Index, h.Checkpoint.Term)
-		n.clearDurableViews()
-		n.captureDurableView(h.Checkpoint.Index, h.Checkpoint.Term, true)
-	}
-	n.fsmMu.Unlock()
+		return replaceErr
+	})
 	if adopted {
 		n.retireTree(oldTree, old)
 	} else {
@@ -426,20 +457,24 @@ func readSnapshotEnvelope(r io.Reader) (*raft.SnapshotMeta, error) {
 	return &meta, nil
 }
 func (n *Node) installClone(r io.Reader) error {
+	_, err := n.installCloneMeta(r)
+	return err
+}
+func (n *Node) installCloneMeta(r io.Reader) (*raft.SnapshotMeta, error) {
 	meta, err := readSnapshotEnvelope(r)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Tee to a private file; the native generation is fully validated first.
 	f, err := os.CreateTemp(n.config.Directory, ".clone-")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
 	directory, h, err := n.decodeSnapshot(io.TeeReader(r, f))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		if directory != "" {
@@ -447,37 +482,38 @@ func (n *Node) installClone(r io.Reader) error {
 		}
 	}()
 	if h.Checkpoint.Index != meta.Index || h.Checkpoint.Term != meta.Term {
-		return fmt.Errorf("Raft metadata/checkpoint mismatch")
+		return nil, fmt.Errorf("Raft metadata/checkpoint mismatch")
 	}
 	if _, err = f.Seek(0, io.SeekStart); err != nil {
-		return err
+		return nil, err
 	}
 	sink, err := n.snapshots.Create(meta.Version, meta.Index, meta.Term, meta.Configuration, meta.ConfigurationIndex, n.transport)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err = io.Copy(sink, f); err != nil {
 		_ = sink.Cancel()
-		return err
+		return nil, err
 	}
 	if err = sink.Close(); err != nil {
-		return err
+		return nil, err
 	}
+	n.store.recordSnapshotIndex(meta.Index)
 	if n.async() {
 		if err = n.store.resetLogs(h.Checkpoint.Index, h.Certificate.Body.Hash); err != nil {
-			return err
+			return nil, err
 		}
 		if err = n.installCertificate(h.Certificate); err != nil {
-			return err
+			return nil, err
 		}
 		n.advanceDurable(h.Certificate)
 		n.configurationIndex.Store(h.Certificate.Body.ConfigurationIndex)
 	}
 	if err = publishGeneration(n.config.Directory, directory); err != nil {
-		return err
+		return nil, err
 	}
 	directory = ""
-	return nil
+	return meta, nil
 }
 func readCheckpoint(tree *storage.LSMTree, cluster string) (checkpoint, error) {
 	b, ok, e := tree.Get(appliedKey)

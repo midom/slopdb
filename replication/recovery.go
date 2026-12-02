@@ -115,6 +115,7 @@ func RecoverStable(ctx context.Context, config RecoveryConfig) (result RecoveryR
 		}
 	}()
 	seen := map[string]bool{}
+	inspected := map[string]bool{}
 	var cluster string
 	var best *durableCertificate
 	for _, path := range config.Sources {
@@ -188,6 +189,7 @@ func RecoverStable(ctx context.Context, config RecoveryConfig) (result RecoveryR
 		if e = validateCertificate(&certificate, config.Token, cluster); e != nil {
 			return result, e
 		}
+		inspected[source.metadata.ID] = true
 		source.certificate = &certificate
 		if best == nil || certificate.Body.Index > best.Body.Index {
 			best = &certificate
@@ -206,13 +208,22 @@ func RecoverStable(ctx context.Context, config RecoveryConfig) (result RecoveryR
 	if best == nil {
 		return result, fmt.Errorf("no valid stable-point certificate")
 	}
+	inspectedVoters := 0
 	for _, member := range best.Body.Configuration.Servers {
 		if member.Suffrage == raft.Voter {
 			if !seen[string(member.ID)] {
 				return result, fmt.Errorf("recovery requires offline sources for every voter; missing %s", member.ID)
 			}
+			if inspected[string(member.ID)] {
+				inspectedVoters++
+			}
 			result.Voters = append(result.Voters, string(member.ID))
 		}
+	}
+	quorum := len(result.Voters)/2 + 1
+	minInspected := len(result.Voters) - quorum + 1
+	if inspectedVoters < minInspected {
+		return result, fmt.Errorf("recovery requires at least %d readable voter log stores to intersect every quorum of %d (got %d)", minInspected, len(result.Voters), inspectedVoters)
 	}
 	result.Version = 1
 	result.RecoveryID = randomID()

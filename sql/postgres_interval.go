@@ -37,8 +37,14 @@ func ParsePostgresInterval(text string) (months, days int32, micros int64, err e
 		dst.Add(dst, value)
 	}
 	quantity := func(text string) (*big.Rat, bool) {
-		if strings.ContainsAny(text, "/xXpP") {
+		if len(text) == 0 || len(text) > 128 || strings.ContainsAny(text, "/xXpP") {
 			return nil, false
+		}
+		if idx := strings.IndexAny(text, "eE"); idx >= 0 {
+			exp, err := strconv.ParseInt(text[idx+1:], 10, 64)
+			if err != nil || exp > 20 || exp < -20 {
+				return nil, false
+			}
 		}
 		r, ok := new(big.Rat).SetString(text)
 		return r, ok

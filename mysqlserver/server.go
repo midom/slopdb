@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"slopdb/db"
@@ -33,8 +34,10 @@ type Config struct {
 	RequireTLS bool
 	// MaxPacketBytes bounds incoming logical packets and long parameter data.
 	// Zero uses 64 MiB. MaxPreparedStatements defaults to 1024 per connection.
+	// MaxConnections bounds concurrent client connections; zero uses 1024.
 	MaxPacketBytes        int
 	MaxPreparedStatements int
+	MaxConnections        int
 	// HandshakeTimeout defaults to 10 seconds.
 	HandshakeTimeout time.Duration
 }
@@ -42,20 +45,22 @@ type Config struct {
 // Server owns listeners and client sessions, but never closes the Database.
 // Multiple Serve calls can expose the same database on TCP and Unix sockets.
 type Server struct {
-	startedAt  time.Time
-	database   *db.Database
-	config     Config
-	mu         sync.Mutex
-	closed     bool
-	listeners  map[net.Listener]struct{}
-	clients    map[net.Conn]context.CancelFunc
-	wg         sync.WaitGroup
-	done       chan struct{}
-	namedLocks namedLocks
-	accounts   serverAccounts
-	closeError error
-	binlogMu   sync.Mutex
-	binlog     *binlogState
+	startedAt             time.Time
+	database              *db.Database
+	config                Config
+	bootstrapPasswordHash string
+	handshakeID           atomic.Uint32
+	mu                    sync.Mutex
+	closed                bool
+	listeners             map[net.Listener]struct{}
+	clients               map[net.Conn]context.CancelFunc
+	wg                    sync.WaitGroup
+	done                  chan struct{}
+	namedLocks            namedLocks
+	accounts              serverAccounts
+	closeError            error
+	binlogMu              sync.Mutex
+	binlog                *binlogState
 }
 
 func New(database *db.Database, config Config) (*Server, error) {
@@ -77,10 +82,13 @@ func New(database *db.Database, config Config) (*Server, error) {
 	if config.MaxPreparedStatements == 0 {
 		config.MaxPreparedStatements = 1024
 	}
+	if config.MaxConnections == 0 {
+		config.MaxConnections = 1024
+	}
 	if config.HandshakeTimeout == 0 {
 		config.HandshakeTimeout = 10 * time.Second
 	}
-	if config.MaxPacketBytes < 1024 || config.MaxPreparedStatements < 1 || config.HandshakeTimeout < 0 {
+	if config.MaxPacketBytes < 1024 || config.MaxPreparedStatements < 1 || config.MaxConnections < 1 || config.HandshakeTimeout < 0 {
 		return nil, errors.New("invalid MySQL server limits")
 	}
 	var err error
@@ -88,7 +96,9 @@ func New(database *db.Database, config Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("MySQL TLS: %w", err)
 	}
-	server := &Server{startedAt: time.Now(), database: database, config: config, listeners: make(map[net.Listener]struct{}), clients: make(map[net.Conn]context.CancelFunc), done: make(chan struct{})}
+	bootstrapHash := passwordHash(config.Password)
+	config.Password = "" // Retain the double-SHA1 verifier, not the plaintext password.
+	server := &Server{startedAt: time.Now(), database: database, config: config, bootstrapPasswordHash: bootstrapHash, listeners: make(map[net.Listener]struct{}), clients: make(map[net.Conn]context.CancelFunc), done: make(chan struct{})}
 	if err := server.initAccounts(); err != nil {
 		return nil, err
 	}
@@ -127,17 +137,19 @@ func (s *Server) Serve(listener net.Listener) error {
 			_ = conn.Close()
 			return nil
 		}
+		if len(s.clients) >= s.config.MaxConnections {
+			s.mu.Unlock()
+			cancel()
+			_ = conn.Close()
+			continue
+		}
 		s.clients[conn] = cancel
 		s.wg.Add(1)
 		s.mu.Unlock()
 		go func() {
 			defer s.wg.Done()
 			defer func() { cancel(); _ = conn.Close(); s.mu.Lock(); delete(s.clients, conn); s.mu.Unlock() }()
-			backendID, err := s.database.ReserveBackendID()
-			if err != nil {
-				return
-			}
-			c := &client{startedAt: time.Now(), server: s, conn: conn, writer: packetWriter{conn: conn}, ctx: ctx, cancel: cancel, id: backendID, autocommit: true, statements: make(map[uint32]*prepared)}
+			c := &client{startedAt: time.Now(), server: s, conn: conn, writer: packetWriter{conn: conn}, ctx: ctx, cancel: cancel, autocommit: true, statements: make(map[uint32]*prepared)}
 			c.run()
 		}()
 	}

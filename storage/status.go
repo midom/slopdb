@@ -87,11 +87,9 @@ func (l *LSMTree) populateStatusLocked(s *LSMStats) {
 			}
 			continue
 		}
-		readers := make(map[uint64]*SSTableReader, len(s.Levels[level].Files))
-		if l.view != nil {
-			for _, slot := range l.view.levels[level] {
-				readers[slot.meta.Number] = slot.entry.reader
-			}
+		metas := make(map[uint64]*FileMetaData, len(s.Levels[level].Files))
+		for _, f := range l.levels[level] {
+			metas[f.Number] = f
 		}
 		s.Levels[level].WriteCompression, _ = l.opt.compressionType(level)
 		if level > 0 {
@@ -103,9 +101,9 @@ func (l *LSMTree) populateStatusLocked(s *LSMStats) {
 		for i := range s.Levels[level].Files {
 			file := &s.Levels[level].Files[i]
 			file.Compacting = l.compacting[file.Number]
-			if r := readers[file.Number]; r != nil {
-				file.MaxSequence, file.RangeTombstones = r.maxSeq, len(r.rangeDeletes)
-				file.IndexBytes, file.FilterBytes = len(r.indexData), len(r.filterData)
+			if m := metas[file.Number]; m != nil {
+				file.MaxSequence, file.RangeTombstones = m.maxSeq, len(m.rangeDeletes)
+				file.IndexBytes, file.FilterBytes = m.indexBytes, m.filterBytes
 			}
 		}
 	}

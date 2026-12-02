@@ -2,6 +2,7 @@ package postgresserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,9 +15,95 @@ import (
 	"slopdb/sql"
 )
 
+var errAlreadyReported = errors.New("error already reported to client")
+
+type packetQueue struct {
+	mu       sync.Mutex
+	items    []frontendPacket
+	bytes    int
+	maxItems int
+	maxBytes int
+	closed   bool
+	changed  chan struct{}
+}
+
+func newPacketQueue(maxItems, maxBytes int) *packetQueue {
+	if maxBytes < 64<<10 {
+		maxBytes = 64 << 10
+	}
+	return &packetQueue{maxItems: maxItems, maxBytes: maxBytes, changed: make(chan struct{})}
+}
+
+func (q *packetQueue) signalLocked() {
+	close(q.changed)
+	q.changed = make(chan struct{})
+}
+
+func (q *packetQueue) push(ctx context.Context, pkt frontendPacket) bool {
+	for {
+		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			return false
+		}
+		if len(q.items) < q.maxItems && (len(q.items) == 0 || q.bytes+len(pkt.body) <= q.maxBytes) {
+			q.items = append(q.items, pkt)
+			q.bytes += len(pkt.body)
+			q.signalLocked()
+			q.mu.Unlock()
+			return true
+		}
+		wait := q.changed
+		q.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+func (q *packetQueue) pop(ctx context.Context) (frontendPacket, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			pkt := q.items[0]
+			q.items[0] = frontendPacket{}
+			q.items = q.items[1:]
+			if len(q.items) == 0 {
+				q.items = q.items[:0]
+			}
+			q.bytes -= len(pkt.body)
+			q.signalLocked()
+			q.mu.Unlock()
+			return pkt, true
+		}
+		if q.closed {
+			q.mu.Unlock()
+			return frontendPacket{}, false
+		}
+		wait := q.changed
+		q.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return frontendPacket{}, false
+		}
+	}
+}
+
+func (q *packetQueue) close() {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		q.signalLocked()
+	}
+	q.mu.Unlock()
+}
+
 type client struct {
 	startedAt                   time.Time
-	incoming                    <-chan frontendPacket
+	incoming                    *packetQueue
 	server                      *Server
 	conn                        net.Conn
 	ctx                         context.Context
@@ -47,6 +134,12 @@ func (c *client) run() {
 	if err := c.startup(); err != nil {
 		return
 	}
+	backendID, err := c.server.database.ReserveBackendID()
+	if err != nil {
+		_ = c.fatal("57P01", err.Error())
+		return
+	}
+	c.id = backendID
 	session, err := c.server.database.NewInspectionSession(c.ctx)
 	if err != nil {
 		_ = c.fatal("57P01", err.Error())
@@ -68,12 +161,12 @@ func (c *client) run() {
 	if err := c.welcome(); err != nil {
 		return
 	}
-	incoming := make(chan frontendPacket)
+	incoming := newPacketQueue(64, c.server.config.MaxPacketBytes)
 	c.incoming = incoming
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		defer close(incoming)
+		defer incoming.close()
 		defer c.cancel()
 		defer c.conn.Close()
 		for {
@@ -85,15 +178,17 @@ func (c *client) run() {
 			if err != nil {
 				return
 			}
-			select {
-			case incoming <- frontendPacket{kind[0], body}:
-			case <-c.ctx.Done():
+			if !incoming.push(c.ctx, frontendPacket{kind[0], body}) {
 				return
 			}
 		}
 	}()
 	defer func() { c.cancel(); _ = c.conn.Close(); <-readerDone }()
-	for packet := range incoming {
+	for {
+		packet, ok := incoming.pop(c.ctx)
+		if !ok {
+			return
+		}
 		if c.ctx.Err() != nil {
 			return
 		}
@@ -130,6 +225,9 @@ func (c *client) run() {
 		c.activeMu.Unlock()
 		cancel()
 		if err != nil {
+			if errors.Is(err, errAlreadyReported) {
+				return
+			}
 			if c.writeError(err) != nil {
 				return
 			}
@@ -282,7 +380,7 @@ func (c *client) dispatch(ctx context.Context, message pgproto3.FrontendMessage)
 		c.skipUntilSync = false
 		if err := c.finishImplicit(ctx); err != nil {
 			if writeErr := c.writeError(err); writeErr != nil {
-				return writeErr
+				return errAlreadyReported
 			}
 			return c.ready()
 		}
@@ -393,7 +491,7 @@ func (c *client) executeSQL(ctx context.Context, p *prepared, args []any) (*db.E
 func (c *client) executePortal(ctx context.Context, p *portal, maxRows uint32) error {
 	ctx = sql.WithActivityQuery(ctx, p.prepared.original)
 	c.currentSQL = p.prepared.original
-	if c.failed && p.prepared.kind != "ROLLBACK" && p.prepared.kind != "COMMIT" {
+	if c.failed && p.prepared.kind != "ROLLBACK" && p.prepared.kind != "COMMIT" && p.prepared.kind != "END" {
 		return &protocolError{"25P02", "current transaction is aborted; roll back before continuing"}
 	}
 	if p.prepared.empty {
@@ -488,7 +586,7 @@ func (c *client) simple(ctx context.Context, query string) error {
 		for _, part := range parts {
 			word := strings.ToUpper(sql.NewTokenizer(part).Next().Value)
 			switch word {
-			case "BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE":
+			case "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE":
 				implicit = false
 			}
 		}
@@ -505,7 +603,9 @@ func (c *client) simple(ctx context.Context, query string) error {
 			c.failed = false
 		}
 	}()
-	for _, part := range parts {
+	committedImplicit := false
+	for idx, part := range parts {
+		isLast := idx == len(parts)-1
 		c.currentSQL = part
 		c.reportPositions = len(parts) == 1 && part == query && !strings.Contains(part, "$")
 		copyCommand, err := parseCopy(part)
@@ -517,6 +617,16 @@ func (c *client) simple(ctx context.Context, query string) error {
 			count, e := c.runCopy(ctx, copyCommand)
 			if e != nil {
 				return e
+			}
+			if implicit && isLast {
+				commitRes, err := c.session.ExecContext(ctx, "COMMIT")
+				if err != nil {
+					return err
+				}
+				committedImplicit = true
+				if err := c.reportCommitPosition(commitRes); err != nil {
+					return err
+				}
 			}
 			if e = c.send(&pgproto3.CommandComplete{CommandTag: []byte(fmt.Sprintf("COPY %d", count))}); e != nil {
 				return e
@@ -560,6 +670,16 @@ func (c *client) simple(ctx context.Context, query string) error {
 				fields = described
 			}
 		}
+		if implicit && isLast {
+			commitRes, err := c.session.ExecContext(ctx, "COMMIT")
+			if err != nil {
+				return err
+			}
+			committedImplicit = true
+			if err := c.reportCommitPosition(commitRes); err != nil {
+				return err
+			}
+		}
 		if len(fields) > 0 {
 			if err := c.send(fieldDescription(fields, nil)); err != nil {
 				return err
@@ -577,7 +697,7 @@ func (c *client) simple(ctx context.Context, query string) error {
 			return err
 		}
 	}
-	if implicit {
+	if implicit && !committedImplicit {
 		result, err := c.session.ExecContext(ctx, "COMMIT")
 		if err != nil {
 			return err

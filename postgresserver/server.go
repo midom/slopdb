@@ -36,9 +36,11 @@ type Config struct {
 	RequireTLS bool
 	// MaxPacketBytes bounds startup packets and frontend message bodies.
 	// Zero uses 64 MiB. Prepared statements and portals default to 1024 per connection.
+	// MaxConnections bounds concurrent client connections; zero uses 1024.
 	MaxPacketBytes        int
 	MaxPreparedStatements int
 	MaxPortals            int
+	MaxConnections        int
 	// HandshakeTimeout defaults to 10 seconds.
 	HandshakeTimeout time.Duration
 }
@@ -80,10 +82,13 @@ func New(database *db.Database, config Config) (*Server, error) {
 	if config.MaxPreparedStatements == 0 {
 		config.MaxPreparedStatements = 1024
 	}
+	if config.MaxConnections == 0 {
+		config.MaxConnections = 1024
+	}
 	if config.HandshakeTimeout == 0 {
 		config.HandshakeTimeout = 10 * time.Second
 	}
-	if config.MaxPacketBytes < 1024 || config.MaxPreparedStatements < 1 || config.MaxPortals < 1 || config.HandshakeTimeout < 0 {
+	if config.MaxPacketBytes < 1024 || config.MaxPreparedStatements < 1 || config.MaxPortals < 1 || config.MaxConnections < 1 || config.HandshakeTimeout < 0 {
 		return nil, errors.New("invalid PostgreSQL server limits")
 	}
 	var err error
@@ -147,17 +152,19 @@ func (s *Server) Serve(listener net.Listener) error {
 			_ = conn.Close()
 			return nil
 		}
+		if len(s.clients) >= s.config.MaxConnections {
+			s.mu.Unlock()
+			cancel()
+			_ = conn.Close()
+			continue
+		}
 		s.clients[conn] = cancel
 		s.wg.Add(1)
 		s.mu.Unlock()
 		go func() {
 			defer s.wg.Done()
 			defer func() { cancel(); _ = conn.Close(); s.mu.Lock(); delete(s.clients, conn); s.mu.Unlock() }()
-			backendID, err := s.database.ReserveBackendID()
-			if err != nil {
-				return
-			}
-			c := &client{startedAt: time.Now(), server: s, conn: conn, ctx: ctx, cancel: cancel, id: backendID, statements: make(map[string]*prepared), portals: make(map[string]*portal)}
+			c := &client{startedAt: time.Now(), server: s, conn: conn, ctx: ctx, cancel: cancel, statements: make(map[string]*prepared), portals: make(map[string]*portal)}
 			c.run()
 		}()
 	}

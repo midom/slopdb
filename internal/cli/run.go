@@ -26,13 +26,17 @@ import (
 
 var (
 	queryRunning     atomic.Int32
+	queryWG          sync.WaitGroup
 	shuttingDown     atomic.Bool
 	sigChan          chan os.Signal
 	cancelFunc       func()
 	cancelMu         sync.Mutex
+	currentRLMu      sync.Mutex
+	currentRL        *readline.Instance
 	currentNode      *replication.Node
 	currentDB        *db.Database
 	currentDBPath    string
+	currentTempDir   string
 	currentDBOptions *storage.Options
 	currentDBMu      sync.Mutex // protects database replacement against signal-driven close
 )
@@ -187,6 +191,7 @@ func Run() {
 	currentDB = database
 	currentDBPath = dbPath
 	defer func() {
+		closeCLIOutputFiles()
 		if err := closeCurrentDatabase(); err != nil {
 			fmt.Fprintf(os.Stderr, "Error closing database: %v\n", err)
 			os.Exit(1)
@@ -276,18 +281,41 @@ func Run() {
 func closeCurrentDatabase() error {
 	currentDBMu.Lock()
 	defer currentDBMu.Unlock()
+	var err error
 	if currentNode != nil {
-		return currentNode.Close()
+		err = currentNode.Close()
+		currentNode = nil
+		currentDB = nil
+	} else if currentDB != nil {
+		err = currentDB.Close()
+		currentDB = nil
 	}
-	if currentDB != nil {
-		return currentDB.Close()
+	if currentTempDir != "" {
+		_ = os.RemoveAll(currentTempDir)
+		currentTempDir = ""
 	}
-	return nil
+	return err
 }
 
-// os.Exit skips defers, so every explicit exit after opening must close first.
+// os.Exit skips defers, so every explicit exit after opening must cancel active
+// queries, restore terminal state, flush/close output files, and close the DB.
 func exitCLI(status int) {
 	shuttingDown.Store(true)
+	cancelMu.Lock()
+	cancel := cancelFunc
+	cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	queryWG.Wait()
+	currentRLMu.Lock()
+	rl := currentRL
+	currentRL = nil
+	currentRLMu.Unlock()
+	if rl != nil {
+		_ = rl.Close()
+	}
+	closeCLIOutputFiles()
 	if err := closeCurrentDatabase(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error closing database: %v\n", err)
 		status = 1
@@ -329,7 +357,17 @@ func processREPL() {
 		processBasic()
 		return
 	}
-	defer rl.Close()
+	currentRLMu.Lock()
+	currentRL = rl
+	currentRLMu.Unlock()
+	defer func() {
+		currentRLMu.Lock()
+		if currentRL == rl {
+			currentRL = nil
+		}
+		currentRLMu.Unlock()
+		_ = rl.Close()
+	}()
 
 	fmt.Printf("slopdb v0.1.0 — SQLite-like database with LSM-tree storage\n")
 	fmt.Printf("Database: %s\n", currentDBPath)
@@ -366,7 +404,7 @@ func processREPL() {
 		}
 
 		buffer.WriteString(line)
-		buffer.WriteString(" ")
+		buffer.WriteString("\n")
 
 		if hasStatementTerminator(buffer.String(), cliParseOptions()) {
 			sql := strings.TrimSpace(buffer.String())
@@ -405,7 +443,25 @@ func processBasic() {
 }
 
 func executeSQL(sql string, showTiming bool) {
+	defer func() {
+		if cliCfg.onceFile != nil {
+			_ = cliCfg.onceFile.Close()
+			cliCfg.onceFile = nil
+			if cliCfg.oncePrevOutput != nil {
+				cliCfg.output = cliCfg.oncePrevOutput
+				cliCfg.oncePrevOutput = nil
+			} else if cliCfg.outputFile != nil {
+				cliCfg.output = cliCfg.outputFile
+			} else {
+				cliCfg.output = os.Stdout
+			}
+		}
+	}()
 	if shuttingDown.Load() {
+		return
+	}
+	if currentDB == nil {
+		fmt.Fprintln(os.Stderr, "Error: no database is currently open")
 		return
 	}
 	if cliCfg.echo || cliCfg.trace {
@@ -439,7 +495,9 @@ func executeSQL(sql string, showTiming bool) {
 	}
 	done := make(chan execResult, 1)
 
+	queryWG.Add(1)
 	go func() {
+		defer queryWG.Done()
 		result, err := currentDB.ExecContext(ctx, sql)
 		done <- execResult{result, err}
 	}()
@@ -480,19 +538,13 @@ func executeSQL(sql string, showTiming bool) {
 		}
 	}
 
-	if result != nil && result.Changes > 0 && len(result.Columns) == 0 && result.LastID == 0 {
+	if result != nil && len(result.Columns) == 0 && (cliCfg.changes || (result.Changes > 0 && result.LastID == 0)) {
 		cliPrintf("changes: %d\n", result.Changes)
 	}
 
 	if cliCfg.timer || showTiming {
 		fmt.Fprintf(os.Stderr, "Run Time: real %.3f ms\n",
 			float64(wallElapsed.Microseconds())/1000.0)
-	}
-
-	if cliCfg.onceFile != nil {
-		cliCfg.onceFile.Close()
-		cliCfg.onceFile = nil
-		cliCfg.output = os.Stdout
 	}
 }
 
@@ -750,6 +802,10 @@ func handleDotCommand(cmd string) {
 		}
 
 	case cmd == ".output":
+		if cliCfg.outputFile != nil {
+			_ = cliCfg.outputFile.Close()
+			cliCfg.outputFile = nil
+		}
 		cliCfg.output = os.Stdout
 
 	case strings.HasPrefix(cmd, ".output "):
@@ -758,6 +814,10 @@ func handleDotCommand(cmd string) {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		} else {
+			if cliCfg.outputFile != nil {
+				_ = cliCfg.outputFile.Close()
+			}
+			cliCfg.outputFile = f
 			cliCfg.output = f
 		}
 
@@ -767,6 +827,11 @@ func handleDotCommand(cmd string) {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		} else {
+			if cliCfg.onceFile != nil {
+				_ = cliCfg.onceFile.Close()
+			} else {
+				cliCfg.oncePrevOutput = cliCfg.output
+			}
 			cliCfg.onceFile = f
 			cliCfg.output = f
 		}
@@ -817,10 +882,44 @@ func splitSQL(input string) []string {
 func hasStatementTerminator(input string, options sqldb.ParseOptions) bool {
 	tokens := sqldb.NewTokenizerWithOptions(input, options)
 	last := sqldb.TokEOF
+	parenDepth := 0
+	sawCreate := false
+	trigger := false
+	blockDepth := 0
+	caseDepth := 0
+	first := true
 	for token := tokens.Next(); token.Type != sqldb.TokEOF; token = tokens.Next() {
+		upper := strings.ToUpper(token.Value)
+		if first {
+			first = false
+			sawCreate = upper == "CREATE"
+		}
+		if sawCreate && upper == "TRIGGER" {
+			trigger = true
+		}
+		switch token.Type {
+		case sqldb.TokLParen:
+			parenDepth++
+		case sqldb.TokRParen:
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case sqldb.TokKeyword, sqldb.TokIdent:
+			if trigger && upper == "BEGIN" {
+				blockDepth++
+			} else if blockDepth > 0 && upper == "CASE" {
+				caseDepth++
+			} else if blockDepth > 0 && upper == "END" {
+				if caseDepth > 0 {
+					caseDepth--
+				} else {
+					blockDepth--
+				}
+			}
+		}
 		last = token.Type
 	}
-	return last == sqldb.TokSemicolon
+	return last == sqldb.TokSemicolon && parenDepth == 0 && blockDepth == 0
 }
 
 func cliParseOptions() sqldb.ParseOptions {

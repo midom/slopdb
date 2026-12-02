@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	"github.com/hashicorp/raft"
 	"slopdb/storage"
@@ -16,9 +17,22 @@ import (
 // The Raft log and votes live in a separate, synchronously written native LSM.
 // Application snapshots never copy this node's term, vote or identity.
 type diskStore struct {
-	tree  *storage.LSMTree
-	async bool
-	mu    sync.Mutex
+	tree          *storage.LSMTree
+	async         bool
+	mu            sync.Mutex
+	snapshotIndex atomic.Uint64
+}
+
+func (s *diskStore) recordSnapshotIndex(index uint64) {
+	for {
+		cur := s.snapshotIndex.Load()
+		if index <= cur {
+			return
+		}
+		if s.snapshotIndex.CompareAndSwap(cur, index) {
+			return
+		}
+	}
 }
 
 func logKey(i uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'z'}, i) }
@@ -146,6 +160,7 @@ func (s *diskStore) historyHash(index uint64) ([32]byte, error) {
 func (s *diskStore) resetLogs(index uint64, hash [32]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.snapshotIndex.Store(index)
 	value, _ := json.Marshal(hashAnchor{index, hash})
 	return s.tree.ApplyReplicated([]storage.Mutation{{Key: []byte{'z'}, Value: []byte{'{'}, RangeDelete: true}, {Key: []byte{'h'}, Value: []byte{'i'}, RangeDelete: true}, {Key: anchorKey, Value: value}})
 }
@@ -163,12 +178,25 @@ func (s *diskStore) DeleteRange(min, max uint64) error {
 	}
 	batch := []storage.Mutation{{Key: logKey(min), Value: end, RangeDelete: true}}
 	if s.async {
-		// Only prefix compaction advances the anchor; suffix truncation preserves it.
+		// Only genuine prefix compaction advances the anchor; suffix conflict
+		// truncation (even when TrailingLogs == 0 and min == first) must preserve it,
+		// and anchorKey must never move backwards (e.g. InstallSnapshot compacting old logs).
 		first, err := s.FirstIndex()
 		if err != nil {
 			return err
 		}
-		if first != 0 && min <= first {
+		last, err := s.LastIndex()
+		if err != nil {
+			return err
+		}
+		var currentAnchor hashAnchor
+		if raw, found, err := s.tree.Get(anchorKey); err != nil {
+			return err
+		} else if found {
+			_ = json.Unmarshal(raw, &currentAnchor)
+		}
+		isPrefixCompaction := first != 0 && min <= first && (max < last || max <= s.snapshotIndex.Load())
+		if isPrefixCompaction && max > currentAnchor.Index {
 			hash, err := s.hashAt(max)
 			if err != nil {
 				return err
@@ -204,6 +232,7 @@ func (s *diskStore) GetUint64(k []byte) (uint64, error) {
 func (s *diskStore) installSnapshotAnchor(index uint64, hash [32]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.recordSnapshotIndex(index)
 	value, _ := json.Marshal(hashAnchor{index, hash})
 	return s.tree.ApplyReplicated([]storage.Mutation{{Key: anchorKey, Value: value}, {Key: hashKey(index), Value: hash[:]}})
 }

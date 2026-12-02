@@ -62,6 +62,8 @@ func (d *Database) OpenMySQLDatabase(ctx context.Context, name string, create bo
 func (s *Session) RecordMySQLProtocolResult(hasColumns bool, changes int64, rows uint64) {
 	s.gate.Lock()
 	defer s.gate.Unlock()
+	_ = s.db.execution.RLockContextForReader(context.Background(), s.executionReader)
+	defer s.db.execution.RUnlockForReader(s.executionReader)
 	if s.closed || s.closing.Load() || s.db.closed.Load() {
 		return
 	}

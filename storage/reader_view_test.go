@@ -2,7 +2,7 @@ package storage
 
 import (
 	"encoding/binary"
-	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -87,9 +87,8 @@ func TestReaderViewRetirementWaitsForEveryReference(t *testing.T) {
 		t.Fatal("last reference did not retire view")
 	}
 	for _, slot := range old.files {
-		_, err := slot.entry.reader.file.ReadAt(make([]byte, 1), 0)
-		if !errors.Is(err, os.ErrClosed) {
-			t.Fatalf("retired descriptor not closed: %v", err)
+		if _, err := os.Stat(filepath.Join(l.dir, fmt.Sprintf("%d.sst", slot.meta.Number))); !os.IsNotExist(err) {
+			t.Fatalf("retired SSTable %d still exists on disk: %v", slot.meta.Number, err)
 		}
 	}
 	if err := l.Close(); err != nil {

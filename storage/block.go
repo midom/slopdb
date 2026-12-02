@@ -66,22 +66,25 @@ func (b *BlockBuilder) Add(key, value []byte) {
 	}
 }
 
-func (b *BlockBuilder) Finish() []byte {
+func (b *BlockBuilder) finishRaw() []byte {
 	if b.finished {
 		return b.buf
 	}
 	b.finished = true
 	for _, r := range b.restarts {
-		tmp := make([]byte, 4)
-		binary.LittleEndian.PutUint32(tmp, r)
-		b.buf = append(b.buf, tmp...)
+		b.buf = binary.LittleEndian.AppendUint32(b.buf, r)
 	}
-	tmp := make([]byte, 4)
-	binary.LittleEndian.PutUint32(tmp, uint32(len(b.restarts)))
-	b.buf = append(b.buf, tmp...)
+	b.buf = binary.LittleEndian.AppendUint32(b.buf, uint32(len(b.restarts)))
+	return b.buf
+}
+
+func (b *BlockBuilder) Finish() []byte {
+	if b.finished {
+		return b.buf
+	}
+	b.finishRaw()
 	crc := crc32.ChecksumIEEE(b.buf)
-	binary.LittleEndian.PutUint32(tmp, crc)
-	b.buf = append(b.buf, tmp...)
+	b.buf = binary.LittleEndian.AppendUint32(b.buf, crc)
 	return b.buf
 }
 
@@ -170,12 +173,11 @@ type BlockIterator struct {
 	block                    *BlockReader
 	offset                   int
 	prevOffset               int
-	prevOffset2              int
 	key                      []byte
-	prevKey                  []byte
 	value                    []byte
-	prevValue                []byte
 	valid                    bool
+	afterEnd                 bool
+	dataBlock                bool // compare stripped user keys during restart binary search
 	err                      error
 	reuseKey                 bool // private lookups and explicitly borrowed streaming iterators
 	reverseKeyScratch        []byte
@@ -211,6 +213,9 @@ func (it *BlockIterator) Next() {
 	end := len(it.block.data) - it.block.numRestarts*4 - 4
 	if it.offset < 0 || it.offset >= end {
 		it.valid = false
+		if it.offset >= end {
+			it.afterEnd = true
+		}
 		return
 	}
 	start := it.offset
@@ -240,16 +245,20 @@ func (it *BlockIterator) Next() {
 	it.trimReusableScratch()
 	it.prevOffset = start
 	it.valid = true
+	it.afterEnd = false
 }
 
 func (it *BlockIterator) Prev() {
-	target := it.prevOffset
-	if !it.valid {
-		target = len(it.block.data) - it.block.numRestarts*4 - 4
-	}
 	if it.err != nil {
 		it.valid = false
 		return
+	}
+	if !it.valid && !it.afterEnd {
+		return
+	}
+	target := it.prevOffset
+	if !it.valid {
+		target = len(it.block.data) - it.block.numRestarts*4 - 4
 	}
 	if len(it.reverseEntries) > 0 && target > it.reverseStart && target <= it.reverseEnd {
 		it.restorePrevious(target)
@@ -266,6 +275,7 @@ func (it *BlockIterator) Prev() {
 	}
 	if lo == 0 {
 		it.valid = false
+		it.afterEnd = false
 		it.offset = 0
 		return
 	}
@@ -302,6 +312,7 @@ func (it *BlockIterator) Prev() {
 	}
 	if len(it.reverseEntries) == 0 {
 		it.valid = false
+		it.afterEnd = false
 		it.offset = 0
 		return
 	}
@@ -332,20 +343,24 @@ func (it *BlockIterator) restorePrevious(target int) {
 	}
 	it.value = position.value
 	it.valid = true
+	it.afterEnd = false
 	it.trimReusableScratch()
 }
 
 func (it *BlockIterator) SeekToLast() {
 	if it.err != nil || it.block.numRestarts == 0 {
 		it.valid = false
+		it.afterEnd = false
 		return
 	}
 	it.valid = false
+	it.afterEnd = true
 	it.Prev()
 }
 
 func (it *BlockIterator) Seek(key []byte) {
 	it.valid = false
+	it.afterEnd = false
 	reuse := it.reuseKey
 	if reuse {
 		it.key = it.key[:0]
@@ -359,7 +374,14 @@ func (it *BlockIterator) Seek(key []byte) {
 	it.value = nil
 	it.offset = 0
 	if len(it.block.restarts) == 0 {
+		it.afterEnd = true
 		return
+	}
+	compareKey := func(entry []byte) int {
+		if it.dataBlock && len(entry) >= 8 {
+			return bytes.Compare(entry[:len(entry)-8], key)
+		}
+		return bytes.Compare(entry, key)
 	}
 	// Choose the restart strictly before the target, preserving older versions
 	// when one user key spans restart points.
@@ -375,7 +397,7 @@ func (it *BlockIterator) Seek(key []byte) {
 				it.err = err
 				return
 			}
-			if bytes.Compare(probe, key) < 0 {
+			if compareKey(probe) < 0 {
 				lo = mid + 1
 			} else {
 				hi = mid
@@ -386,36 +408,14 @@ func (it *BlockIterator) Seek(key []byte) {
 		}
 	}
 	for it.Next(); it.Valid(); it.Next() {
-		if bytes.Compare(it.key, key) >= 0 {
+		if compareKey(it.key) >= 0 {
 			return
 		}
 	}
 }
 
-func bytesLE(a, b []byte) bool {
-	minLen := len(a)
-	if len(b) < minLen {
-		minLen = len(b)
-	}
-	for i := 0; i < minLen; i++ {
-		if a[i] < b[i] {
-			return true
-		}
-		if a[i] > b[i] {
-			return false
-		}
-	}
-	return len(a) <= len(b)
-}
-
 func putVarint(buf *[]byte, v uint64) {
-	tmp := make([]byte, binary.MaxVarintLen64)
-	n := binary.PutUvarint(tmp, v)
-	*buf = append(*buf, tmp[:n]...)
-}
-
-func getVarint(data []byte) (uint64, int) {
-	return binary.Uvarint(data)
+	*buf = binary.AppendUvarint(*buf, v)
 }
 
 // Most pages use one-byte prefix lengths and one- or two-byte value lengths.

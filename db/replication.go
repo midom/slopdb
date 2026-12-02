@@ -176,6 +176,25 @@ func (d *Database) WithReplicaStopped(fn func() error) error {
 func (d *Database) ReloadReplicaCatalog() error {
 	return d.WithReplicaStopped(func() error { return d.reloadReplicaCatalog() })
 }
+
+// ReloadReplicaCatalogLocked reloads the replica catalog when the caller is
+// already running inside a WithReplicaStopped callback.
+func (d *Database) ReloadReplicaCatalogLocked() error {
+	return d.reloadReplicaCatalog()
+}
+
+// ReplaceReplicaStorageLocked adopts a verified snapshot generation when the
+// caller is already running inside a WithReplicaStopped callback.
+func (d *Database) ReplaceReplicaStorageLocked(next *storage.LSMTree, directory string, publish func() error) error {
+	if err := publish(); err != nil {
+		return err
+	}
+	previous := d.currentStorage.Load()
+	d.lsm, d.dir = next, directory
+	d.currentStorage.Store(next)
+	previous.NotifyChangeReaders()
+	return d.reloadReplicaCatalog()
+}
 func (d *Database) reloadReplicaCatalog() error {
 	options := *d.opt
 	options.Replica = true

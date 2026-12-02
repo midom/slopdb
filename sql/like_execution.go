@@ -77,6 +77,19 @@ func (p likePattern) match(input string) bool {
 	return p.matchWithCollation(input, "")
 }
 
+func likeCollationKey(collation Collation, s string) string {
+	if unicodeMySQLCollation(collation) {
+		return unicodeMySQLKey(collation, s, false)
+	}
+	if _, ok := mysqlCollation(string(collation)); ok {
+		if strings.HasSuffix(string(collation), "_BIN") {
+			return s
+		}
+		return mysqlGeneralCIKey(s)
+	}
+	return collation.Key(s)
+}
+
 func (p likePattern) matchWithCollation(input string, collation Collation) bool {
 	if !p.valid {
 		return false
@@ -96,7 +109,7 @@ func (p likePattern) matchWithCollation(input string, collation Collation) bool 
 		}
 		equal := ti < len(p.tokens) && p.tokens[ti].r == p.fold(r)
 		if collation != "" && ti < len(p.tokens) && !p.tokens[ti].wild {
-			equal = unicodeMySQLKey(collation, string(r), false) == unicodeMySQLKey(collation, string(p.tokens[ti].r), false)
+			equal = likeCollationKey(collation, string(r)) == likeCollationKey(collation, string(p.tokens[ti].r))
 		}
 		if ti < len(p.tokens) && (p.tokens[ti].wild && p.tokens[ti].r == '_' || !p.tokens[ti].wild && equal) {
 			si += n
@@ -147,6 +160,37 @@ func (s *Schema) matchLikeKind(input, pattern string, escape byte, sensitive, bi
 }
 
 func (s *Schema) matchLikeValues(input, pattern Value, escape byte) bool {
+	return s.matchLikeValuesForceInsensitive(input, pattern, escape, false)
+}
+
+func (p likePattern) normalizeLiterals(transform func(string) string) likePattern {
+	if !p.valid {
+		return p
+	}
+	out := likePattern{valid: true, sensitive: true, bytes: p.bytes}
+	var run strings.Builder
+	flush := func() {
+		if run.Len() == 0 {
+			return
+		}
+		for _, r := range transform(run.String()) {
+			out.tokens = append(out.tokens, likeToken{r: r, wild: false})
+		}
+		run.Reset()
+	}
+	for _, tok := range p.tokens {
+		if tok.wild {
+			flush()
+			out.tokens = append(out.tokens, tok)
+		} else {
+			run.WriteRune(tok.r)
+		}
+	}
+	flush()
+	return out
+}
+
+func (s *Schema) matchLikeValuesForceInsensitive(input, pattern Value, escape byte, forceInsensitive bool) bool {
 	left, right := input.String(), pattern.String()
 	if s.expressionMySQL() {
 		left, right = mysqlStringValue(input), mysqlStringValue(pattern)
@@ -155,10 +199,16 @@ func (s *Schema) matchLikeValues(input, pattern Value, escape byte) bool {
 	if collation == "" && !input.Binary && !pattern.Binary {
 		collation = s.collation
 	}
-	sensitive := false
+	sensitive := s.PostgresMode() && !forceInsensitive
 	binary := s.expressionMySQL() && (input.Type == ColBlob || pattern.Type == ColBlob)
 	if binary && collation == "" {
-		return s.matchLikeKind(left, right, escape, true, true)
+		return s.matchLikeKind(left, right, escape, !forceInsensitive, true)
+	}
+	if forceInsensitive {
+		if unicodeMySQLCollation(collation) {
+			return compileLikeMode(right, escape, true).matchWithCollation(left, collation)
+		}
+		return compileLikeMode(right, escape, false).matchWithCollation(left, "")
 	}
 	if unicodeMySQLCollation(collation) {
 		// Wildcards count original code points. Collation expansions must not
@@ -168,12 +218,12 @@ func (s *Schema) matchLikeValues(input, pattern Value, escape byte) bool {
 	if _, ok := mysqlCollation(string(collation)); ok {
 		sensitive = strings.HasSuffix(string(collation), "_BIN")
 		if !sensitive {
-			left = mysqlGeneralCIKey(left)
-			right = mysqlGeneralCIKey(right)
+			p := compileLikeMode(right, escape, true).normalizeLiterals(mysqlGeneralCIKey)
+			return p.match(mysqlGeneralCIKey(left))
 		}
-	} else if collation != "" {
-		left = collation.Key(left)
-		right = collation.Key(right)
+	} else if collation != "" && collation != BinaryCollation {
+		p := compileLikeMode(right, escape, true).normalizeLiterals(collation.Key)
+		return p.match(collation.Key(left))
 	} else if _, ok := MySQLSession(s.ctx); ok && (input.Binary || pattern.Binary) {
 		sensitive = true
 	}

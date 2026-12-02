@@ -363,11 +363,21 @@ func (s *Schema) deleteJoined(stmt *DeleteStmt) (int64, *ResultSet, error) {
 	if err != nil {
 		return 0, nil, err
 	}
+	deleted := int64(0)
 	for _, candidate := range candidates {
-		table, info, row := candidate.table.name, candidate.table.info, candidate.original
+		table, info := candidate.table.name, candidate.table.info
+		data, found, err := s.schemaGet(candidate.key)
+		if err != nil {
+			return 0, nil, err
+		}
+		if !found {
+			continue
+		}
+		row := decodeRow(data, info)
 		if err := s.deletePhysicalRow(table, info, candidate.key, row); err != nil {
 			return 0, nil, err
 		}
+		deleted++
 	}
-	return int64(len(candidates)), nil, nil
+	return deleted, nil, nil
 }

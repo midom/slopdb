@@ -106,7 +106,7 @@ func (s *Schema) processForeignActions(start int) error {
 				if !present || !s.foreignValuesEqual(values, before) {
 					continue
 				}
-				identity := reference.table + "\x00" + reference.key.Name + "\x00" + action + "\x00" + string(entry.Key.UserKey)
+				identity := reference.table + "\x00" + reference.key.Name + "\x00" + strings.Join(reference.key.Columns, "\x01") + "\x00" + action + "\x00" + string(entry.Key.UserKey)
 				for _, value := range after {
 					identity += string(s.valueIdentity(value))
 				}

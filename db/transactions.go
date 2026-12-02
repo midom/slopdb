@@ -214,6 +214,37 @@ func (s *Session) execParsedInto(ctx context.Context, statements []sql.Statement
 	return result, err
 }
 
+// ResetForReuse discards uncommitted writes, temporary tables, and session-local
+// settings in place so pooled connections can reuse this session and its prepared
+// statements without closing and recreating the session.
+func (s *Session) ResetForReuse(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.gate.LockContext(ctx); err != nil {
+		return err
+	}
+	defer s.gate.Unlock()
+	if err := s.db.execution.RLockContextForReader(ctx, s.executionReader); err != nil {
+		return err
+	}
+	defer s.db.execution.RUnlockForReader(s.executionReader)
+	if s.closed || s.closing.Load() || s.db.closed.Load() {
+		return ErrSessionClosed
+	}
+	if s.schema.InTransaction() {
+		_ = s.schema.Rollback()
+	}
+	s.schema.ResetForReuse()
+	if r := s.db.activityRecord(s.schema); r != nil {
+		r.mu.Lock()
+		r.value.Dialect = s.schema.Dialect()
+		r.mu.Unlock()
+	}
+	s.db.locks.release(s.schema)
+	return nil
+}
+
 // Close discards this session's uncommitted writes. It does not close the database.
 func (s *Session) Close() error {
 	s.closing.Store(true)
@@ -264,7 +295,7 @@ func (db *Database) BeginContext(ctx context.Context) (*Tx, error) {
 		return nil, err
 	}
 	defer cancel()
-	session, err := db.NewSession()
+	session, err := db.newSessionContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -336,6 +367,9 @@ func (tx *Tx) Rollback() error {
 	s.db.mu.Lock()
 	defer s.db.mu.Unlock()
 	if s.closed || !s.schema.InTransaction() {
+		if !s.closed {
+			s.closeLocked()
+		}
 		if err := s.terminalTransactionError(); err != nil {
 			return err
 		}

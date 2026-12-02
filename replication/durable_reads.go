@@ -54,12 +54,15 @@ func (n *Node) captureDurableView(index, term uint64, published bool) {
 			old.tree.ReleaseSnapshot(old.sequence)
 		}
 		views.pending[index] = view
-		for len(views.pending) > 8 {
+		for len(views.pending) > 64 {
 			oldest := ^uint64(0)
-			for index := range views.pending {
-				if index < oldest {
-					oldest = index
+			for idx := range views.pending {
+				if idx < oldest {
+					oldest = idx
 				}
+			}
+			if oldest == ^uint64(0) {
+				break
 			}
 			old := views.pending[oldest]
 			old.tree.ReleaseSnapshot(old.sequence)
@@ -138,7 +141,7 @@ func (n *Node) checkDurableReadHealth(ctx context.Context) error {
 	if err := n.failure(); err != nil {
 		return err
 	}
-	if n.recovering.Load() || n.raftNode() == nil {
+	if n.recovering.Load() || n.draining.Load() || n.raftNode() == nil {
 		return ErrRecovering
 	}
 	return nil

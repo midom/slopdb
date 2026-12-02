@@ -238,6 +238,18 @@ func decodeBindings(s *prepared, p []byte) ([]any, error) {
 			switch byte(s.types[i]) {
 			case 16, 249, 250, 251, 252, 255:
 				args[i] = value
+			case 0, 246:
+				v, err := sql.NewDecimalValue(string(value))
+				if err != nil {
+					return nil, err
+				}
+				args[i] = v
+			case 245:
+				v, err := sql.NewJSONValue(string(value))
+				if err != nil {
+					return nil, err
+				}
+				args[i] = v
 			default:
 				args[i] = string(value)
 			}

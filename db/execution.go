@@ -166,6 +166,9 @@ func (s *Session) tryPointUpdate(ctx context.Context, statements []sql.Statement
 	if s.schema.HasReplicaReadSnapshot() {
 		return nil, false, nil
 	}
+	if ctx.Value(publicationAbortContextKey{}) != nil {
+		return nil, false, nil
+	}
 	held := d.locks.snapshot(s.schema)
 	catalog, err := d.locks.acquirePointCatalog(s.schema)
 	if err != nil {
@@ -196,6 +199,7 @@ func (s *Session) tryPointUpdate(ctx context.Context, statements []sql.Statement
 		dst = new(ExecResult)
 	}
 	*dst = ExecResult{Changes: changes}
+	s.schema.RecordMySQLFunctionResult(stmt, changes, 0)
 	if err == nil {
 		d.recordCommitPosition(s.schema, dst)
 	}

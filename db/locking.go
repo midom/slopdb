@@ -496,7 +496,11 @@ func (m *lockManager) snapshot(owner *sql.Schema) int {
 	return len(state.changes)
 }
 func (m *lockManager) restore(owner *sql.Schema, mark int) {
-	state := m.state(owner)
+	raw, ok := m.states.Load(owner)
+	if !ok {
+		return
+	}
+	state := raw.(*ownerLocks)
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if mark > len(state.changes) {
@@ -558,10 +562,10 @@ func (db *Database) waitForLockPolicy(ctx context.Context, owner *sql.Schema, re
 		started := time.Now()
 		defer func() { owner.RecordLockWait(time.Since(started)) }()
 	}
-	reader := db.locks.state(owner).id
+	root := db.locks
+	reader := root.state(owner).id
 	db.execution.RUnlockForReader(reader)
 	defer func() { _ = db.execution.RLockContextForReader(context.Background(), reader) }()
-	root := db.locks
 	shard := root.shards[root.shardIndex(request.Resource)]
 	// Keep both waiter registries coherent with the detector's graph -> shard
 	// lock order, including fairness ordering while a waiter enters or leaves.
@@ -625,7 +629,7 @@ func (db *Database) waitForLockPolicy(ctx context.Context, owner *sql.Schema, re
 			state.mu.Unlock()
 			return err
 		}
-		if abortDue && db.hasPublicationVictimsLocked(shard, owner, request, processedVictims) {
+		if abortDue && db.hasPublicationVictimsLocked(root, shard, owner, request, processedVictims) {
 			shard.mu.Unlock()
 			state.mu.Unlock()
 			abortCtx := ctx
@@ -633,7 +637,7 @@ func (db *Database) waitForLockPolicy(ctx context.Context, owner *sql.Schema, re
 			if !deadline.IsZero() {
 				abortCtx, cancel = context.WithDeadline(ctx, deadline)
 			}
-			err := db.abortPublicationBlockers(abortCtx, owner, request, processedVictims)
+			err := db.abortPublicationBlockers(abortCtx, root, owner, request, processedVictims)
 			cancel()
 			if err != nil {
 				if ctx.Err() == nil && !deadline.IsZero() && !time.Now().Before(deadline) {

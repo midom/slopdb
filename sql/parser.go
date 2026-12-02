@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const maxParseDepth = 256
+
 type Parser struct {
 	tok              *Tokenizer
 	cur              Token
@@ -15,6 +17,19 @@ type Parser struct {
 	parameterCount   int
 	showStatusFilter bool
 	tableRefError    error
+	depth            int
+}
+
+func (p *Parser) enterDepth() error {
+	p.depth++
+	if p.depth > maxParseDepth {
+		return fmt.Errorf("expression nesting depth exceeds limit (%d)", maxParseDepth)
+	}
+	return nil
+}
+
+func (p *Parser) leaveDepth() {
+	p.depth--
 }
 
 func Parse(sql string) ([]Statement, error) {
@@ -1685,6 +1700,10 @@ func (p *Parser) parseDrop() (Statement, error) {
 }
 
 func (p *Parser) parseExpression() (Expression, error) {
+	if err := p.enterDepth(); err != nil {
+		return nil, err
+	}
+	defer p.leaveDepth()
 	left, err := p.parseOr()
 	if err != nil {
 		return nil, err
@@ -1742,6 +1761,10 @@ func (p *Parser) parseAnd() (Expression, error) {
 
 func (p *Parser) parseNot() (Expression, error) {
 	if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "NOT" {
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		peek := p.tok.Peek()
 		if peek.Type == TokKeyword && strings.ToUpper(peek.Value) == "EXISTS" {
 			p.advance()
@@ -1857,23 +1880,21 @@ func (p *Parser) parseComparison() (Expression, error) {
 		if err != nil {
 			return nil, err
 		}
+		op := "LIKE"
 		if ilike {
-			left = &FuncCallExpr{Name: "LOWER", Args: []Expression{left}}
-			right = &FuncCallExpr{Name: "LOWER", Args: []Expression{right}}
+			op = "ILIKE"
 		}
-		be := &BinaryExpr{Left: left, Op: "LIKE", Right: right}
+		be := &BinaryExpr{Left: left, Op: op, Right: right}
 		if p.tok.options.MySQLQuoting {
 			be.Escape = '\\'
 		}
 		if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "ESCAPE" {
 			p.advance()
-			if p.cur.Type == TokString {
-				if len(p.cur.Value) != 1 {
-					return nil, fmt.Errorf("ESCAPE requires a one-byte string")
-				}
-				be.Escape = p.cur.Value[0]
-				p.advance()
+			if p.cur.Type != TokString || len(p.cur.Value) != 1 {
+				return nil, fmt.Errorf("ESCAPE requires a one-byte string")
 			}
+			be.Escape = p.cur.Value[0]
+			p.advance()
 		}
 		return be, nil
 	}
@@ -1887,13 +1908,11 @@ func (p *Parser) parseComparison() (Expression, error) {
 		be := &BinaryExpr{Left: left, Op: "GLOB", Right: right}
 		if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "ESCAPE" {
 			p.advance()
-			if p.cur.Type == TokString {
-				if len(p.cur.Value) != 1 {
-					return nil, fmt.Errorf("ESCAPE requires a one-byte string")
-				}
-				be.Escape = p.cur.Value[0]
-				p.advance()
+			if p.cur.Type != TokString || len(p.cur.Value) != 1 {
+				return nil, fmt.Errorf("ESCAPE requires a one-byte string")
 			}
+			be.Escape = p.cur.Value[0]
+			p.advance()
 		}
 		return be, nil
 	}
@@ -1916,23 +1935,21 @@ func (p *Parser) parseComparison() (Expression, error) {
 			if err != nil {
 				return nil, err
 			}
+			op := "NOT LIKE"
 			if strings.EqualFold(peek.Value, "ILIKE") {
-				left = &FuncCallExpr{Name: "LOWER", Args: []Expression{left}}
-				right = &FuncCallExpr{Name: "LOWER", Args: []Expression{right}}
+				op = "NOT ILIKE"
 			}
-			be := &BinaryExpr{Left: left, Op: "NOT LIKE", Right: right}
+			be := &BinaryExpr{Left: left, Op: op, Right: right}
 			if p.tok.options.MySQLQuoting {
 				be.Escape = '\\'
 			}
 			if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "ESCAPE" {
 				p.advance()
-				if p.cur.Type == TokString {
-					if len(p.cur.Value) != 1 {
-						return nil, fmt.Errorf("ESCAPE requires a one-byte string")
-					}
-					be.Escape = p.cur.Value[0]
-					p.advance()
+				if p.cur.Type != TokString || len(p.cur.Value) != 1 {
+					return nil, fmt.Errorf("ESCAPE requires a one-byte string")
 				}
+				be.Escape = p.cur.Value[0]
+				p.advance()
 			}
 			return be, nil
 		}
@@ -1946,13 +1963,11 @@ func (p *Parser) parseComparison() (Expression, error) {
 			be := &BinaryExpr{Left: left, Op: "NOT GLOB", Right: right}
 			if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "ESCAPE" {
 				p.advance()
-				if p.cur.Type == TokString {
-					if len(p.cur.Value) != 1 {
-						return nil, fmt.Errorf("ESCAPE requires a one-byte string")
-					}
-					be.Escape = p.cur.Value[0]
-					p.advance()
+				if p.cur.Type != TokString || len(p.cur.Value) != 1 {
+					return nil, fmt.Errorf("ESCAPE requires a one-byte string")
 				}
+				be.Escape = p.cur.Value[0]
+				p.advance()
 			}
 			return be, nil
 		}
@@ -2149,6 +2164,10 @@ func (p *Parser) parseMultiplicative() (Expression, error) {
 
 func (p *Parser) parseUnary() (Expression, error) {
 	if p.cur.Type == TokKeyword && strings.EqualFold(p.cur.Value, "BINARY") {
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		p.advance()
 		right, err := p.parseUnary()
 		if err != nil {
@@ -2157,6 +2176,10 @@ func (p *Parser) parseUnary() (Expression, error) {
 		return &UnaryExpr{Op: "BINARY", Right: right}, nil
 	}
 	if p.cur.Type == TokMinus || p.cur.Type == TokPlus || p.cur.Type == TokTilde {
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		op := p.cur.Value
 		p.advance()
 		right, err := p.parseUnary()

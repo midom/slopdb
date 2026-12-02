@@ -206,8 +206,9 @@ func (s *Schema) recursiveCTE(c CommonTableExpr) (*ResultSet, error) {
 		}
 		s.cteScope[c.Name] = delta
 		// A recursive term must observe this iteration's frontier, never a memo from
-		// the preceding iteration (including correlated subquery membership caches).
-		s.clearSelectCaches()
+		// the preceding iteration (including correlated subquery membership caches),
+		// without closing outer query spill stores in s.queryDisks.
+		s.clearSelectMemoCaches()
 		next, err := s.Select(step)
 		if err != nil {
 			return nil, err

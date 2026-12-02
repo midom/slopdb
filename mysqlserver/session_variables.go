@@ -226,6 +226,9 @@ func (c *client) setSessionVariables(tokens []sql.Token) (*db.ExecResult, bool, 
 	}
 	if strings.EqualFold(tokens[i].Value, "SESSION") || strings.EqualFold(tokens[i].Value, "LOCAL") {
 		i++
+		if i >= len(tokens) {
+			return nil, true, fmt.Errorf("missing system variable assignment")
+		}
 	}
 	if i < len(tokens) && strings.EqualFold(tokens[i].Value, "TRANSACTION") {
 		return nil, false, nil

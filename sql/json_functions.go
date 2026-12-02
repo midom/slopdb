@@ -52,10 +52,23 @@ func decodeJSONDocument(value Value) (any, error) {
 	return document, nil
 }
 
+const (
+	maxJSONDepth       = 100
+	maxJSONPathSteps   = 262144
+	maxJSONPathMatches = 65536
+	maxJSONOutputBytes = 16 << 20
+)
+
 func jsonResult(document any) (Value, error) {
+	if jsonDepth(document) > maxJSONDepth {
+		return NewNullValue(), fmt.Errorf("JSON nesting depth exceeds %d", maxJSONDepth)
+	}
 	data, err := json.Marshal(document)
 	if err != nil {
 		return NewNullValue(), err
+	}
+	if len(data) > maxJSONOutputBytes {
+		return NewNullValue(), fmt.Errorf("JSON value exceeds size limit")
 	}
 	return Value{Type: ColJSON, Text: string(data)}, nil
 }
@@ -214,59 +227,77 @@ func jsonChildren(value any) []any {
 }
 
 func jsonPathValues(value any, legs []jsonPathLeg) []any {
-	if len(legs) == 0 {
-		return []any{value}
-	}
-	leg := legs[0]
-	if leg.recursive {
-		out := jsonPathValues(value, legs[1:])
-		for _, child := range jsonChildren(value) {
-			out = append(out, jsonPathValues(child, legs)...)
+	steps := 0
+	var out []any
+	var walk func(v any, rem []jsonPathLeg)
+	walk = func(v any, rem []jsonPathLeg) {
+		steps++
+		if steps > maxJSONPathSteps || len(out) >= maxJSONPathMatches {
+			return
 		}
-		return out
-	}
-	if leg.wildcard {
-		var out []any
-		switch value.(type) {
-		case []any:
-			if !leg.array {
-				return nil
+		if len(rem) == 0 {
+			out = append(out, v)
+			return
+		}
+		leg := rem[0]
+		if leg.recursive {
+			walk(v, rem[1:])
+			for _, child := range jsonChildren(v) {
+				walk(child, rem)
+				if steps > maxJSONPathSteps || len(out) >= maxJSONPathMatches {
+					return
+				}
 			}
-		case map[string]any:
-			if leg.array {
-				return nil
+			return
+		}
+		if leg.wildcard {
+			switch v.(type) {
+			case []any:
+				if !leg.array {
+					return
+				}
+			case map[string]any:
+				if leg.array {
+					return
+				}
+			default:
+				return
 			}
-		default:
-			return nil
+			for _, child := range jsonChildren(v) {
+				walk(child, rem[1:])
+				if steps > maxJSONPathSteps || len(out) >= maxJSONPathMatches {
+					return
+				}
+			}
+			return
 		}
-		for _, child := range jsonChildren(value) {
-			out = append(out, jsonPathValues(child, legs[1:])...)
+		if leg.array {
+			array, ok := v.([]any)
+			if !ok {
+				array = []any{v}
+			}
+			index := leg.index
+			if leg.last {
+				index = len(array) - 1 - index
+			}
+			if index < 0 || index >= len(array) {
+				return
+			}
+			walk(array[index], rem[1:])
+			return
 		}
-		return out
-	}
-	if leg.array {
-		array, ok := value.([]any)
+		object, ok := v.(map[string]any)
 		if !ok {
-			array = []any{value}
+			return
 		}
-		index := leg.index
-		if leg.last {
-			index = len(array) - 1 - index
+		child, ok := object[leg.key]
+		if !ok {
+			return
 		}
-		if index < 0 || index >= len(array) {
-			return nil
-		}
-		return jsonPathValues(array[index], legs[1:])
+		walk(child, rem[1:])
 	}
-	object, ok := value.(map[string]any)
-	if !ok {
-		return nil
-	}
-	child, ok := object[leg.key]
-	if !ok {
-		return nil
-	}
-	return jsonPathValues(child, legs[1:])
+	walk(value, legs)
+	return out
 }
 
 func jsonPathHasWildcard(legs []jsonPathLeg) bool {
@@ -367,12 +398,40 @@ func jsonModify(value any, legs []jsonPathLeg, replacement any, mode string) (an
 }
 
 func jsonScalarEqual(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
 	an, aok := a.(json.Number)
 	bn, bok := b.(json.Number)
 	if aok && bok {
 		av, ae := NewDecimalValue(string(an))
 		bv, be := NewDecimalValue(string(bn))
 		return ae == nil && be == nil && ValueCompare(av, bv) == 0
+	}
+	if ao, ok := a.(map[string]any); ok {
+		bo, ok := b.(map[string]any)
+		if !ok || len(ao) != len(bo) {
+			return false
+		}
+		for k, av := range ao {
+			bv, exists := bo[k]
+			if !exists || !jsonScalarEqual(av, bv) {
+				return false
+			}
+		}
+		return true
+	}
+	if aa, ok := a.([]any); ok {
+		ba, ok := b.([]any)
+		if !ok || len(aa) != len(ba) {
+			return false
+		}
+		for i := range aa {
+			if !jsonScalarEqual(aa[i], ba[i]) {
+				return false
+			}
+		}
+		return true
 	}
 	left, _ := json.Marshal(a)
 	right, _ := json.Marshal(b)
@@ -751,6 +810,13 @@ func evaluateJSONFunction(name string, args []Value) (Value, error) {
 				if other, ok := candidate.(map[string]any); ok {
 					for key, value := range target {
 						if child, exists := other[key]; exists && jsonScalarEqual(value, child) {
+							found = true
+							break
+						}
+					}
+				} else if array, ok := candidate.([]any); ok {
+					for _, b := range array {
+						if jsonScalarEqual(target, b) {
 							found = true
 							break
 						}

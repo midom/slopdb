@@ -24,7 +24,12 @@ func (it *levelIterator) currentKey() (InternalKey, bool) {
 	}
 	return it.iter.currentKey()
 }
-func (it *viewTableIterator) currentKey() (InternalKey, bool) { return iteratorCurrentKey(it.Iterator) }
+func (it *viewTableIterator) currentKey() (InternalKey, bool) {
+	if it.err != nil || it.iter == nil {
+		return InternalKey{}, false
+	}
+	return it.iter.currentKey()
+}
 func (it *maxSeqIter) currentKey() (InternalKey, bool)        { return iteratorCurrentKey(it.inner) }
 func (it *fileIterator) currentKey() (InternalKey, bool)      { return it.iter.currentKey() }
 func (it *MemTableIterator) currentKey() (InternalKey, bool) {
@@ -87,7 +92,7 @@ func (it *maxSeqIter) currentValueInto(dst []byte) []byte {
 	return iteratorCurrentValueInto(it.inner, dst)
 }
 func (it *viewTableIterator) currentValueInto(dst []byte) []byte {
-	return iteratorCurrentValueInto(it.Iterator, dst)
+	return it.iter.currentValueInto(dst)
 }
 func (it *fileIterator) currentValueInto(dst []byte) []byte { return it.iter.currentValueInto(dst) }
 func (it *MemTableIterator) currentValueInto(dst []byte) []byte {

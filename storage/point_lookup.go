@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"sync"
+	"sync/atomic"
 )
 
 // Point lookup needs no public iterator state. Reusable private buffers decode
@@ -32,15 +33,24 @@ func releasePointWorkspace(workspace *pointWorkspace) {
 }
 
 func (r *SSTableReader) pointLookup(key []byte, snapshot uint64, workspace *pointWorkspace) (KeyValue, bool, uint64, error) {
+	return r.pointLookupWithStats(key, snapshot, workspace, nil, nil)
+}
+
+func (r *SSTableReader) pointLookupWithStats(key []byte, snapshot uint64, workspace *pointWorkspace, bloomHits, bloomMisses *atomic.Int64) (KeyValue, bool, uint64, error) {
 	var rd uint64
 	for _, kv := range r.rangeDeletes {
 		if kv.Key.SeqNum <= snapshot && kv.Key.SeqNum > rd && bytes.Compare(key, kv.Key.UserKey) >= 0 && bytes.Compare(key, kv.Value) < 0 {
 			rd = kv.Key.SeqNum
 		}
 	}
-	bf := NewBloomFilter(10)
-	if !bf.MayContain(r.filterData, key) {
+	if !bloomMayContain(r.filterData, key) {
+		if bloomMisses != nil {
+			bloomMisses.Add(1)
+		}
 		return KeyValue{}, false, rd, nil
+	}
+	if bloomHits != nil {
+		bloomHits.Add(1)
 	}
 	if workspace.dataKey == nil {
 		workspace.dataKey = make([]byte, 0, 64)
@@ -66,7 +76,7 @@ func (r *SSTableReader) pointLookup(key []byte, snapshot uint64, workspace *poin
 			}
 			return KeyValue{}, false, rd, fmt.Errorf("invalid data block")
 		}
-		data = BlockIterator{block: reader, key: workspace.dataKey[:0], reuseKey: true, err: reader.err}
+		data = BlockIterator{block: reader, key: workspace.dataKey[:0], reuseKey: true, dataBlock: true, err: reader.err}
 		data.Seek(key)
 		for data.Valid() {
 			k := ParseInternalKey(data.Key())

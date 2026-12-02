@@ -88,8 +88,73 @@ func rewriteInsertValues(e Expression) (Expression, error) {
 				return nil, err
 			}
 		}
+	case *SubqueryExpr:
+		if err := rewriteInsertValuesSelect(x.Stmt); err != nil {
+			return nil, err
+		}
+	case *ExistsExpr:
+		if err := rewriteInsertValuesSelect(x.Stmt); err != nil {
+			return nil, err
+		}
 	}
 	return e, nil
+}
+
+func rewriteInsertValuesSelect(q *SelectStmt) error {
+	if q == nil {
+		return nil
+	}
+	var err error
+	for i := range q.Columns {
+		if q.Columns[i].Expr != nil {
+			q.Columns[i].Expr, err = rewriteInsertValues(q.Columns[i].Expr)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if q.Where != nil {
+		q.Where, err = rewriteInsertValues(q.Where)
+		if err != nil {
+			return err
+		}
+	}
+	if q.Having != nil {
+		q.Having, err = rewriteInsertValues(q.Having)
+		if err != nil {
+			return err
+		}
+	}
+	for i := range q.GroupBy {
+		q.GroupBy[i], err = rewriteInsertValues(q.GroupBy[i])
+		if err != nil {
+			return err
+		}
+	}
+	for i := range q.OrderBy {
+		q.OrderBy[i].Expr, err = rewriteInsertValues(q.OrderBy[i].Expr)
+		if err != nil {
+			return err
+		}
+	}
+	for i := range q.Joins {
+		if q.Joins[i].On != nil {
+			q.Joins[i].On, err = rewriteInsertValues(q.Joins[i].On)
+			if err != nil {
+				return err
+			}
+		}
+		if err := rewriteInsertValuesSelect(q.Joins[i].Subquery); err != nil {
+			return err
+		}
+	}
+	if q.FromExpr != nil {
+		q.FromExpr, err = rewriteInsertValues(q.FromExpr)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // OnConflictClause applies only to a PRIMARY KEY or UNIQUE violation. Target

@@ -76,9 +76,17 @@ func (s *Schema) OpenRowCursor(stmt *SelectStmt) (*RowCursor, bool, error) {
 		}
 		reverse = stmt.OrderBy[0].Desc
 		for i, order := range stmt.OrderBy {
+			if order.NullsFirst || order.NullsLast {
+				return nil, false, nil
+			}
 			ref, ok := order.Expr.(*ColumnRefExpr)
 			if !ok || cursorOrderColumn(stmt, ref.Name) != info.PKColumns[i] || order.Desc != reverse {
 				return nil, false, nil
+			}
+			for _, col := range info.Columns {
+				if col.Name == info.PKColumns[i] && len(col.EnumValues) > 0 {
+					return nil, false, nil
+				}
 			}
 		}
 	}

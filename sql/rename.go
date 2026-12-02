@@ -356,6 +356,8 @@ func formatDMLStatement(stmt Statement) (string, error) {
 		b.WriteString(formatWithSQL(x.With))
 		if x.Replace {
 			b.WriteString("REPLACE INTO ")
+		} else if x.Ignore {
+			b.WriteString("INSERT IGNORE INTO ")
 		} else {
 			b.WriteString("INSERT INTO ")
 		}
@@ -372,8 +374,12 @@ func formatDMLStatement(stmt Statement) (string, error) {
 		} else if x.Select != nil {
 			b.WriteString(" " + formatSelectSQL(x.Select))
 		} else {
-			groups := x.ValueGroups
-			if len(groups) == 0 {
+			var groups [][]Expression
+			if len(x.ValueGroups) > 0 {
+				groups = make([][]Expression, 0, 1+len(x.ValueGroups))
+				groups = append(groups, x.Values)
+				groups = append(groups, x.ValueGroups...)
+			} else {
 				groups = [][]Expression{x.Values}
 			}
 			a := make([]string, len(groups))

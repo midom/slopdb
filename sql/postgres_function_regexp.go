@@ -146,9 +146,8 @@ func postgresOverlay(s *Schema, a []Value) (Value, error) {
 		return NewNullValue(), fmt.Errorf("negative substring length not allowed")
 	}
 	binary := a[0].Type == ColBlob && a[1].Type == ColBlob
-	source, replacement := []rune(postgresText(a[0])), []rune(postgresText(a[1]))
+	var source, replacement []rune
 	if binary {
-		source, replacement = []rune(string(a[0].Blob)), []rune(string(a[1].Blob))
 		source = make([]rune, len(a[0].Blob))
 		replacement = make([]rune, len(a[1].Blob))
 		for i, b := range a[0].Blob {
@@ -157,6 +156,8 @@ func postgresOverlay(s *Schema, a []Value) (Value, error) {
 		for i, b := range a[1].Blob {
 			replacement[i] = rune(b)
 		}
+	} else {
+		source, replacement = []rune(postgresText(a[0])), []rune(postgresText(a[1]))
 	}
 	count := int64(len(replacement))
 	if len(a) > 3 {
@@ -297,7 +298,7 @@ func (s *Schema) postgresRegexpCompile(pattern, flags string) (*mysqlRegexpProgr
 			b.WriteByte(c)
 		}
 		pattern = b.String()
-		if strings.Contains(pattern, "*?") || strings.Contains(pattern, "+?") || strings.Contains(pattern, "}?") {
+		if postgresHasNonGreedyQuantifier(pattern) {
 			return nil, fmt.Errorf("non-greedy PostgreSQL regular expressions are unsupported")
 		}
 	}
@@ -337,13 +338,39 @@ func (s *Schema) postgresRegexpCompile(pattern, flags string) (*mysqlRegexpProgr
 			p.anchored = true
 		}
 	}
-	if s.statementActive && len(s.mysqlRegexpPrograms) < 128 {
+	budget := s.memoryBudget()
+	if s.statementActive && len(s.mysqlRegexpPrograms) < 128 && (budget == 0 || int64(len(pattern))*64 <= budget/8) {
 		if s.mysqlRegexpPrograms == nil {
 			s.mysqlRegexpPrograms = map[string]*mysqlRegexpProgram{}
 		}
 		s.mysqlRegexpPrograms[key] = p
 	}
 	return p, nil
+}
+
+func postgresHasNonGreedyQuantifier(pattern string) bool {
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if inClass {
+			if c == ']' {
+				inClass = false
+			}
+			continue
+		}
+		if c == '[' {
+			inClass = true
+			continue
+		}
+		if (c == '*' || c == '+' || c == '}') && i+1 < len(pattern) && pattern[i+1] == '?' {
+			return true
+		}
+	}
+	return false
 }
 func postgresRegexpEval(s *Schema, name string, a []Value) (Value, error) {
 	if functionAnyNull(a) {

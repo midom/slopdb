@@ -69,6 +69,35 @@ func (s *SessionVariableStmt) ReadsData() bool {
 	return found
 }
 func (s *Schema) ResetSessionState() { s.sessionState.Reset() }
+
+// ResetForReuse restores session-local settings (dialect, isolation, schema
+// search path, read barrier, user variables, and temporary tables) to defaults
+// without tearing down the session or invalidating prepared statements.
+func (s *Schema) ResetForReuse() {
+	s.DiscardTemporaryTables()
+	s.sessionState.Reset()
+	var baseDialect Dialect
+	var baseIsolation IsolationLevel
+	if s.parent != nil {
+		baseDialect = s.parent.dialect
+		baseIsolation = s.parent.isolation
+	}
+	if s.dialect != baseDialect {
+		s.dialect = baseDialect
+		s.dialectEpoch++
+	}
+	s.isolation = baseIsolation
+	s.nextIsolation = ""
+	s.defaultSchema = ""
+	s.searchPath = nil
+	s.schemaAliases = nil
+	s.readBarrier = ""
+	s.lastCommitPosition = ""
+	s.lastInsertIDUnsigned = 0
+	s.mysqlFunctions = mysqlFunctionSessionState{}
+	s.mysqlRand = nil
+	s.foreignConstraintModes = nil
+}
 func (s *Schema) ExecuteSessionVariables(stmt *SessionVariableStmt) error {
 	if !s.MySQLMode() {
 		return fmt.Errorf("user variables require MySQL dialect")

@@ -7,13 +7,11 @@ import (
 	"strings"
 )
 
-// A hash key has the same numeric equivalences as ValueCompare, including
-// integral REALs and signed zero. NULL never matches an equality join.
+// A hash key has the same numeric and JSON equivalences as ValueCompare,
+// including DECIMAL/UNSIGNED/REAL cross-type equality and signed zero.
+// NULL never matches an equality join.
 func appendEqualityKey(dst []byte, value Value) []byte {
-	if !value.Null && value.Type == ColReal && value.Real >= -9223372036854775808.0 && value.Real < 9223372036854775808.0 && value.Real == float64(int64(value.Real)) {
-		value = NewIntValue(int64(value.Real))
-	}
-	return appendValue(dst, value)
+	return appendValueIdentity(dst, value)
 }
 
 func (s *Schema) appendEqualityKey(dst []byte, value Value) []byte {

@@ -2,6 +2,7 @@ package sql
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 	"sort"
 )
@@ -468,21 +469,26 @@ func (s *Schema) evaluateWindow(f *FuncCallExpr, rows []map[string]Value) error 
 				v = NewIntValue(int64(groups[i]) + 1)
 			case "LAG", "LEAD":
 				off := int64(1)
+				nullOff := false
 				var err error
 				if len(f.Args) > 1 {
-					off, err = s.windowInt(f.Args[1], r.row, false)
+					off, nullOff, err = s.windowIntNullable(f.Args[1], r.row, false)
 					if err != nil {
 						return err
 					}
 				}
-				target := windowShift(int64(i), off, f.Name == "LEAD", int64(len(part)))
-				if target >= 0 && target < int64(len(part)) {
-					v, err = s.evalExpr(f.Args[0], part[int(target)].row)
-				} else if len(f.Args) > 2 {
-					v, err = s.evalExpr(f.Args[2], r.row)
-				}
-				if err != nil {
-					return err
+				if nullOff {
+					v = NewNullValue()
+				} else {
+					target := windowShift(int64(i), off, f.Name == "LEAD", int64(len(part)))
+					if target >= 0 && target < int64(len(part)) {
+						v, err = s.evalExpr(f.Args[0], part[int(target)].row)
+					} else if len(f.Args) > 2 {
+						v, err = s.evalExpr(f.Args[2], r.row)
+					}
+					if err != nil {
+						return err
+					}
 				}
 			default:
 				lo, hi, err := s.windowFrame(w, part, i, starts, ends, groups, gs, ge)
@@ -492,17 +498,22 @@ func (s *Schema) evaluateWindow(f *FuncCallExpr, rows []map[string]Value) error 
 				switch f.Name {
 				case "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE":
 					target := int64(lo)
+					nullOff := false
 					if f.Name == "LAST_VALUE" {
 						target = int64(hi) - 1
 					}
 					if f.Name == "NTH_VALUE" {
-						n, err := s.windowInt(f.Args[1], r.row, true)
+						n, isNull, err := s.windowIntNullable(f.Args[1], r.row, true)
 						if err != nil {
 							return err
 						}
-						target = windowShift(int64(lo), n-1, true, int64(len(part)))
+						if isNull {
+							nullOff = true
+						} else {
+							target = windowShift(int64(lo), n-1, true, int64(len(part)))
+						}
 					}
-					if target >= int64(lo) && target < int64(hi) {
+					if !nullOff && target >= int64(lo) && target < int64(hi) {
 						v, err = s.evalExpr(f.Args[0], part[int(target)].row)
 					}
 				default:
@@ -517,15 +528,28 @@ func (s *Schema) evaluateWindow(f *FuncCallExpr, rows []map[string]Value) error 
 	}
 	return nil
 }
-func (s *Schema) windowInt(e Expression, row map[string]Value, positive bool) (int64, error) {
+func (s *Schema) windowIntNullable(e Expression, row map[string]Value, positive bool) (int64, bool, error) {
 	v, err := s.evalExpr(e, row)
+	if err != nil {
+		return 0, false, err
+	}
+	if v.Null {
+		return 0, true, nil
+	}
+	if v.Type != ColInteger || v.Int < 0 || positive && v.Int == 0 {
+		return 0, false, fmt.Errorf("window offset must be a %s integer", map[bool]string{true: "positive", false: "nonnegative"}[positive])
+	}
+	return v.Int, false, nil
+}
+func (s *Schema) windowInt(e Expression, row map[string]Value, positive bool) (int64, error) {
+	n, isNull, err := s.windowIntNullable(e, row, positive)
 	if err != nil {
 		return 0, err
 	}
-	if v.Null || v.Type != ColInteger || v.Int < 0 || positive && v.Int == 0 {
+	if isNull {
 		return 0, fmt.Errorf("window offset must be a %s integer", map[bool]string{true: "positive", false: "nonnegative"}[positive])
 	}
-	return v.Int, nil
+	return n, nil
 }
 
 // Clamp before adding/subtracting to avoid overflow with offsets up to MaxInt64.
@@ -573,7 +597,7 @@ func (s *Schema) windowFrame(w *WindowSpec, p []windowRow, i int, starts, ends, 
 			if err != nil {
 				return 0, err
 			}
-			if off.Null || !isNumeric(off) || toFloat(off) < 0 {
+			if off.Null || !isNumeric(off) || (off.Type == ColReal && (math.IsNaN(off.Real) || math.IsInf(off.Real, 0))) || toFloat(off) < 0 {
 				return 0, fmt.Errorf("RANGE offset must be nonnegative numeric")
 			}
 			cur := p[i].keys[0]
@@ -585,6 +609,12 @@ func (s *Schema) windowFrame(w *WindowSpec, p []windowRow, i int, starts, ends, 
 			}
 			threshold := windowRat(cur)
 			delta := windowRat(off)
+			if threshold == nil || delta == nil {
+				if end {
+					return ends[i], nil
+				}
+				return starts[i], nil
+			}
 			if forward == w.OrderBy[0].Desc {
 				delta.Neg(delta)
 			}
@@ -593,7 +623,12 @@ func (s *Schema) windowFrame(w *WindowSpec, p []windowRow, i int, starts, ends, 
 				v := p[j].keys[0]
 				c := 0
 				if !v.Null && isNumeric(v) {
-					c = windowRat(v).Cmp(threshold)
+					vr := windowRat(v)
+					if vr != nil {
+						c = vr.Cmp(threshold)
+					} else {
+						c = exactNumericCompare(v, NewRealValue(0))
+					}
 					if w.OrderBy[0].Desc {
 						c = -c
 					}

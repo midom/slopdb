@@ -107,22 +107,23 @@ func jsonBinaryValue(value any, depth int) ([]byte, error) {
 		if n, err := strconv.ParseUint(text, 10, 64); err == nil {
 			return binary.LittleEndian.AppendUint64([]byte{10}, n), nil
 		}
-		decimal, err := sql.NewDecimalValue(text)
-		if err != nil {
-			return nil, err
-		}
-		raw := strings.TrimPrefix(decimal.Text, "-")
-		integer, fraction, _ := strings.Cut(raw, ".")
-		precision := len(integer) + len(fraction)
-		scale := len(fraction)
-		if precision <= 65 && scale <= 30 {
-			packed, err := binlogDecimal(decimal.Text, precision, scale)
-			if err != nil {
-				return nil, err
+		if decimal, err := sql.NewDecimalValue(text); err == nil {
+			raw := strings.TrimPrefix(decimal.Text, "-")
+			integer, fraction, _ := strings.Cut(raw, ".")
+			precision := len(integer) + len(fraction)
+			scale := len(fraction)
+			if precision <= 65 && scale <= 30 {
+				packed, err := binlogDecimal(decimal.Text, precision, scale)
+				if err != nil {
+					return nil, err
+				}
+				payload := append([]byte{byte(precision), byte(scale)}, packed...)
+				p := binary.AppendUvarint([]byte{15, typeNewDecimal}, uint64(len(payload)))
+				return append(p, payload...), nil
 			}
-			payload := append([]byte{byte(precision), byte(scale)}, packed...)
-			p := binary.AppendUvarint([]byte{15, typeNewDecimal}, uint64(len(payload)))
-			return append(p, payload...), nil
+		}
+		if f, err := strconv.ParseFloat(text, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return binary.LittleEndian.AppendUint64([]byte{11}, math.Float64bits(f)), nil
 		}
 		return nil, fmt.Errorf("exact JSON number outside MySQL binary representation")
 	case []any:

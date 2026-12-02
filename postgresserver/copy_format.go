@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"strings"
 	"unicode/utf8"
 
 	"slopdb/sql"
@@ -294,7 +295,7 @@ func (c *copyCommand) decode(f copyField, field field) (any, error) {
 		}
 		return decodeValue(data, field.oid, true)
 	}
-	name := field.name
+	name := strings.ToLower(field.name)
 	null := !f.quoted && string(data) == c.null
 	if c.format == "csv" {
 		if c.forceNotNull[name] {
@@ -345,7 +346,7 @@ func (c *copyCommand) encode(values []sql.Value, fields []field) ([]byte, error)
 			continue
 		}
 		if c.format == "csv" {
-			quoted := string(data) == c.null || bytes.IndexAny(data, "\r\n") >= 0 || bytes.IndexByte(data, c.delimiter) >= 0 || bytes.IndexByte(data, c.quote) >= 0 || c.forceQuote[fields[i].name] || c.forceQuote["*"] || bytes.Equal(data, []byte(`\.`))
+			quoted := string(data) == c.null || bytes.IndexAny(data, "\r\n") >= 0 || bytes.IndexByte(data, c.delimiter) >= 0 || bytes.IndexByte(data, c.quote) >= 0 || c.forceQuote[strings.ToLower(fields[i].name)] || c.forceQuote["*"] || bytes.Equal(data, []byte(`\.`))
 			if quoted {
 				out = append(out, c.quote)
 			}

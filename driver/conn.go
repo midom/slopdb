@@ -120,17 +120,13 @@ func (c *conn) ResetSession(ctx context.Context) error {
 	if !c.dirty {
 		return nil
 	}
-	if e := c.session.Close(); e != nil {
+	if e := c.session.ResetForReuse(ctx); e != nil {
 		c.bad = true
-		return e
+		if errors.Is(e, db.ErrSessionClosed) {
+			return sqldriver.ErrBadConn
+		}
+		return sqldriver.ErrBadConn
 	}
-	session, e := c.database.NewSession()
-	if e != nil {
-		c.bad = true
-		return e
-	}
-	c.session = session
-	c.generation++
 	c.dirty = false
 	c.transaction = nil
 	return nil
@@ -253,20 +249,43 @@ func (t *transaction) Rollback() error { return t.finish("ROLLBACK") }
 func (t *transaction) finish(command string) error {
 	c := t.connection
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if t.done || c.transaction != t {
+		c.mu.Unlock()
 		return stdsql.ErrTxDone
 	}
+	if c.active != nil {
+		if command == "ROLLBACK" {
+			// Active rows during Rollback (e.g. concurrent context cancellation
+			// racing Rows.awaitDone vs Tx.awaitDone): close rows outside c.mu,
+			// then proceed to roll back rather than wedging a pinned sql.Conn.
+			active := c.active
+			c.active = nil
+			c.mu.Unlock()
+			_ = active.Close()
+			c.mu.Lock()
+			if t.done || c.transaction != t {
+				c.mu.Unlock()
+				return stdsql.ErrTxDone
+			}
+		} else {
+			c.mu.Unlock()
+			return errRowsActive
+		}
+	}
+	defer c.mu.Unlock()
 	if e := c.ready(context.Background()); e != nil {
 		return e
 	}
 	t.done = true
 	c.transaction = nil
 	c.dirty = true
+	if command == "ROLLBACK" && !c.session.InTransaction() {
+		return nil
+	}
 	_, e := c.session.ExecContext(context.Background(), command)
 	// database/sql considers the transaction finished even when COMMIT fails.
 	// Discard its private writes before a pinned sql.Conn can be used again.
-	if e != nil && command == "COMMIT" {
+	if e != nil && command == "COMMIT" && c.session.InTransaction() {
 		_, rollbackErr := c.session.ExecContext(context.Background(), "ROLLBACK")
 		if rollbackErr != nil {
 			c.bad = true
@@ -391,7 +410,7 @@ var (
 // produces a SelectStmt/UnionStmt, so ordinary direct queries need no second
 // parse or metadata AST clone merely to choose the Rows API.
 func selectQuery(query string, session *db.Session) (bool, error) {
-	first := nativesql.NewTokenizer(query).Next()
+	first := nativesql.NewTokenizerWithOptions(query, session.ParseOptions()).Next()
 	if first.Type == nativesql.TokKeyword && strings.EqualFold(first.Value, "SELECT") {
 		return true, nil
 	}
@@ -412,7 +431,7 @@ func selectQuery(query string, session *db.Session) (bool, error) {
 // A plain query must not allocate a PreparedQuery's plan-counter shards or
 // sync.Pool. The native Query API validates SELECTs as one statement itself.
 func (c *conn) queryText(ctx context.Context, query string) (*rows, error) {
-	first := nativesql.NewTokenizer(query).Next()
+	first := nativesql.NewTokenizerWithOptions(query, c.session.ParseOptions()).Next()
 	selectOnly := first.Type == nativesql.TokKeyword && strings.EqualFold(first.Value, "SELECT")
 	if !selectOnly {
 		// Exec accepts multiple statements; the Rows API deliberately does not.

@@ -750,6 +750,16 @@ func ValueCompare(a, b Value) int {
 		return 0
 	}
 	if a.Type == ColReal && b.Type == ColReal {
+		aNaN, bNaN := math.IsNaN(a.Real), math.IsNaN(b.Real)
+		if aNaN || bNaN {
+			if aNaN && bNaN {
+				return 0
+			}
+			if aNaN {
+				return 1
+			}
+			return -1
+		}
 		if a.Real < b.Real {
 			return -1
 		}
@@ -762,6 +772,9 @@ func ValueCompare(a, b Value) int {
 	aNum, bNum := isNumeric(a), isNumeric(b)
 	if aNum && bNum {
 		compare := func(i int64, f float64) int {
+			if math.IsNaN(f) {
+				return -1
+			}
 			if f >= 9223372036854775808.0 {
 				return -1
 			}

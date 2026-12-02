@@ -115,8 +115,12 @@ func changeRowKey(key []byte) bool { return len(key) >= 10 && key[0] == 1 && key
 
 // Durable SQL catalogs live below 0x01 and rows below 0x02. A range can
 // intersect them without starting at a complete catalog or row key.
+// Empty end matches LSM range-tombstone semantics (empty range, deletes nothing).
 func changeRangeMayContainData(start, end []byte) bool {
-	return bytes.Compare(start, []byte{2}) < 0 && (len(end) == 0 || bytes.Compare(end, []byte{0}) > 0)
+	if len(end) == 0 || bytes.Compare(start, end) >= 0 {
+		return false
+	}
+	return bytes.Compare(start, []byte{2}) < 0 && bytes.Compare(end, []byte{0}) > 0
 }
 
 func (l *LSMTree) ChangeLogHeader() (*ChangeLogHeader, error) {
@@ -189,15 +193,15 @@ func (l *LSMTree) appendChangeLogBounded(batch []Mutation, base uint64, boundari
 		return batch, false, nil
 	}
 	changed := activation >= 0
+	var activationHeader *ChangeLogHeader
 	if activation >= 0 {
-		var header *ChangeLogHeader
 		if enabled {
 			var err error
-			header, err = l.ChangeLogHeader()
+			activationHeader, err = l.ChangeLogHeader()
 			if err != nil {
 				return nil, false, err
 			}
-			if header == nil {
+			if activationHeader == nil {
 				return nil, false, fmt.Errorf("enabled change log has no header")
 			}
 		} else {
@@ -211,21 +215,9 @@ func (l *LSMTree) appendChangeLogBounded(batch []Mutation, base uint64, boundari
 			if err != nil {
 				return nil, false, err
 			}
-			header = &initial
-		}
-		data, err := json.Marshal(header)
-		if err != nil {
-			return nil, false, err
-		}
-		if len(data) > maxChangeLogValueBytes {
-			return nil, false, changeLogSizeError()
+			activationHeader = &initial
 		}
 		batch = append([]Mutation(nil), batch...)
-		for i := range batch {
-			if bytes.Equal(batch[i].Key, changeLogHeaderKey) {
-				batch[i].Value = data
-			}
-		}
 	}
 	if len(boundaries) == 0 {
 		boundaries = []int{len(batch)}
@@ -247,9 +239,42 @@ func (l *LSMTree) appendChangeLogBounded(batch []Mutation, base uint64, boundari
 	}
 	var records []ChangeRecord
 	start := 0
+	headerUpdated := false
+	finalizeActivationHeader := func() error {
+		if activation < 0 || headerUpdated {
+			return nil
+		}
+		if !enabled {
+			if _, err := changeCatalogSize(activationHeader.Catalog); err != nil {
+				return err
+			}
+		}
+		data, err := json.Marshal(activationHeader)
+		if err != nil {
+			return err
+		}
+		if len(data) > maxChangeLogValueBytes {
+			return changeLogSizeError()
+		}
+		for i := range batch {
+			if bytes.Equal(batch[i].Key, changeLogHeaderKey) {
+				batch[i].Value = data
+			}
+		}
+		headerUpdated = true
+		return nil
+	}
 	for _, end := range boundaries {
 		if end < start || end > len(batch) {
 			return nil, false, fmt.Errorf("invalid change log transaction boundary")
+		}
+		// Transactions queued strictly before EnableChangeLog belong to the
+		// baseline catalog rather than the post-activation CDC stream.
+		preActivation := !enabled && activation >= 0 && end <= activation
+		if !preActivation {
+			if err := finalizeActivationHeader(); err != nil {
+				return nil, false, err
+			}
 		}
 		record := ChangeRecord{Time: time.Now().UTC().UnixNano()}
 		recordBytes := uint64(17 + binary.MaxVarintLen64)
@@ -264,6 +289,16 @@ func (l *LSMTree) appendChangeLogBounded(batch []Mutation, base uint64, boundari
 				return err
 			}
 			staged[string(key)] = image{value, !deleted}
+			if preActivation {
+				if changeCatalogKey(key) {
+					if deleted {
+						delete(activationHeader.Catalog, string(key))
+					} else {
+						activationHeader.Catalog[string(key)] = bytes.Clone(value)
+					}
+				}
+				return nil
+			}
 			if deleted && !before.found || !deleted && before.found && bytes.Equal(before.value, value) {
 				return nil
 			}
@@ -311,7 +346,7 @@ func (l *LSMTree) appendChangeLogBounded(batch []Mutation, base uint64, boundari
 				}
 				for key := range staged {
 					data := []byte(key)
-					if bytes.Compare(data, w.Key) >= 0 && (len(w.Value) == 0 || bytes.Compare(data, w.Value) < 0) && (changeRowKey(data) || changeCatalogKey(data)) {
+					if bytes.Compare(data, w.Key) >= 0 && bytes.Compare(data, w.Value) < 0 && (changeRowKey(data) || changeCatalogKey(data)) {
 						if err := addKey(data); err != nil {
 							return nil, false, err
 						}
@@ -340,6 +375,9 @@ func (l *LSMTree) appendChangeLogBounded(batch []Mutation, base uint64, boundari
 			records = append(records, record)
 		}
 		start = end
+	}
+	if err := finalizeActivationHeader(); err != nil {
+		return nil, false, err
 	}
 	if start != len(batch) {
 		return nil, false, fmt.Errorf("incomplete change log boundaries")

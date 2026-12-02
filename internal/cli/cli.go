@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"slopdb/db"
@@ -18,7 +19,9 @@ type cliState struct {
 	mode             string
 	nullStr          string
 	output           io.Writer
+	outputFile       io.WriteCloser
 	onceFile         io.WriteCloser
+	oncePrevOutput   io.Writer
 	echo             bool
 	trace            bool
 	timer            bool
@@ -489,10 +492,27 @@ func processSQLContent(content string) {
 	}
 }
 
+func closeCLIOutputFiles() {
+	if cliCfg.onceFile != nil {
+		_ = cliCfg.onceFile.Close()
+		cliCfg.onceFile = nil
+	}
+	if cliCfg.outputFile != nil {
+		_ = cliCfg.outputFile.Close()
+		cliCfg.outputFile = nil
+	}
+	cliCfg.oncePrevOutput = nil
+	cliCfg.output = os.Stdout
+}
+
 func handleOpen(cmd string) {
 	currentDBMu.Lock()
 	defer currentDBMu.Unlock()
 	if shuttingDown.Load() {
+		return
+	}
+	if currentNode != nil {
+		fmt.Fprintln(os.Stderr, "Error: cannot use .open while running a replicated node")
 		return
 	}
 	parts := strings.Fields(cmd)
@@ -506,13 +526,7 @@ func handleOpen(cmd string) {
 		}
 	}
 
-	if currentDB != nil {
-		if err := currentDB.Close(); err != nil {
-			fmt.Fprintf(os.Stderr, "Error closing database: %v\n", err)
-			return
-		}
-	}
-
+	tempDir := ""
 	if filePath == "" {
 		tmpDir, err := os.MkdirTemp("", "slopdb_mem_*")
 		if err != nil {
@@ -520,18 +534,68 @@ func handleOpen(cmd string) {
 			return
 		}
 		filePath = tmpDir
-	} else if newFlag {
-		os.RemoveAll(filePath)
+		tempDir = tmpDir
+	}
+
+	samePath := false
+	if currentDB != nil && currentDBPath != "" && tempDir == "" {
+		curAbs, err1 := filepath.Abs(currentDBPath)
+		newAbs, err2 := filepath.Abs(filePath)
+		if err1 == nil && err2 == nil && curAbs == newAbs {
+			samePath = true
+		}
 	}
 
 	opt := currentDBOptions
-	var err error
-	currentDB, err = db.Open(filePath, opt)
+	if samePath {
+		if err := currentDB.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "Error closing database: %v\n", err)
+			return
+		}
+		currentDB = nil
+		if newFlag {
+			_ = os.RemoveAll(filePath)
+		}
+		nextDB, err := db.Open(filePath, opt)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error opening %q: %v\n", filePath, err)
+			return
+		}
+		currentDB = nextDB
+		currentDBPath = filePath
+		fmt.Fprintf(os.Stderr, "Opened database: %s\n", filePath)
+		return
+	}
+
+	if newFlag && tempDir == "" {
+		if err := os.RemoveAll(filePath); err != nil {
+			fmt.Fprintf(os.Stderr, "Error removing %q: %v\n", filePath, err)
+			return
+		}
+	}
+
+	nextDB, err := db.Open(filePath, opt)
 	if err != nil {
+		if tempDir != "" {
+			_ = os.RemoveAll(tempDir)
+		}
 		fmt.Fprintf(os.Stderr, "Error opening %q: %v\n", filePath, err)
 		return
 	}
+
+	prevDB := currentDB
+	prevTemp := currentTempDir
+	currentDB = nextDB
 	currentDBPath = filePath
+	currentTempDir = tempDir
+	if prevDB != nil {
+		if closeErr := prevDB.Close(); closeErr != nil {
+			fmt.Fprintf(os.Stderr, "Error closing previous database: %v\n", closeErr)
+		}
+	}
+	if prevTemp != "" {
+		_ = os.RemoveAll(prevTemp)
+	}
 	fmt.Fprintf(os.Stderr, "Opened database: %s\n", filePath)
 }
 

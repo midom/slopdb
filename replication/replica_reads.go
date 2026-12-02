@@ -52,7 +52,7 @@ func (n *Node) checkReplicaReadRole(ctx context.Context) error {
 		return err
 	}
 	r := n.raftNode()
-	if n.recovering.Load() || r == nil {
+	if n.recovering.Load() || n.draining.Load() || r == nil {
 		return ErrRecovering
 	}
 	if n.config.ReplicaReadMaxStaleness == 0 || r.State() != raft.Follower || n.readyTerm.Load() != 0 || n.writeTerm.Load() != 0 {
@@ -252,6 +252,11 @@ func (n *Node) captureReadSnapshot(ctx context.Context, session *sql.Schema) (bo
 // Transaction control in durable mode needs a coherent catalog but reads no
 // application data. It must not request an extra "next" barrier itself.
 func (n *Node) captureReplicaControl(ctx context.Context, session *sql.Schema) (bool, error) {
+	if _, ok := ctx.Deadline(); !ok && n.config.OperationTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, n.config.OperationTimeout)
+		defer cancel()
+	}
 	if err := n.lockReadFSM(ctx); err != nil {
 		return true, err
 	}

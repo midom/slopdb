@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -177,7 +178,20 @@ func newStream(l net.Listener, e endpoint, token, cluster string, serverTLS, cli
 		for {
 			c, err := l.Accept()
 			if err != nil {
-				return
+				select {
+				case <-s.done:
+					return
+				default:
+				}
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				select {
+				case <-s.done:
+					return
+				case <-time.After(20 * time.Millisecond):
+				}
+				continue
 			}
 			select {
 			case slots <- struct{}{}:
@@ -257,14 +271,52 @@ func (s *streamLayer) Dial(a raft.ServerAddress, timeout time.Duration) (net.Con
 	_ = c.SetDeadline(time.Time{})
 	return c, nil
 }
-func (n *Node) request(ctx context.Context, address, method, path string, body io.Reader) (*http.Response, error) {
+func (n *Node) controlTransport(address string) (*http.Transport, error) {
 	e, err := parseEndpoint(address)
 	if err != nil {
 		return nil, err
 	}
-	tr := &http.Transport{DisableKeepAlives: true}
-	tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return dialEndpoint(ctx, e, n.config.ClientTLSConfig)
+	key := e.String()
+	n.httpClientMu.Lock()
+	defer n.httpClientMu.Unlock()
+	if n.httpTransports == nil {
+		n.httpTransports = make(map[string]*http.Transport)
+	}
+	if tr, ok := n.httpTransports[key]; ok {
+		return tr, nil
+	}
+	tr := &http.Transport{
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       30 * time.Second,
+		ResponseHeaderTimeout: n.config.OperationTimeout,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if _, ok := ctx.Deadline(); !ok && n.config.OperationTimeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, n.config.OperationTimeout)
+				defer cancel()
+			}
+			return dialEndpoint(ctx, e, n.config.ClientTLSConfig)
+		},
+	}
+	n.httpTransports[key] = tr
+	return tr, nil
+}
+
+func (n *Node) closeControlTransports() {
+	n.httpClientMu.Lock()
+	transports := n.httpTransports
+	n.httpTransports = nil
+	n.httpClientMu.Unlock()
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (n *Node) request(ctx context.Context, address, method, path string, body io.Reader) (*http.Response, error) {
+	tr, err := n.controlTransport(address)
+	if err != nil {
+		return nil, err
 	}
 	// TLS is performed by DialContext for TCP and Unix sockets alike.
 	req, err := http.NewRequestWithContext(ctx, method, "http://replication"+path, body)
@@ -274,7 +326,6 @@ func (n *Node) request(ctx context.Context, address, method, path string, body i
 	req.Header.Set("Authorization", "Bearer "+n.config.Token)
 	response, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {
-		tr.CloseIdleConnections()
 		return nil, err
 	}
 	if response.StatusCode != http.StatusOK {

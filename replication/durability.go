@@ -271,6 +271,15 @@ func (n *Node) DurableToken() DurabilityToken {
 	return DurabilityToken{Cluster: n.cluster}
 }
 
+func (n *Node) currentPublishedCertificate() *durableCertificate {
+	n.durability.publication.Lock()
+	defer n.durability.publication.Unlock()
+	if n.durability.publishedCertificate != nil {
+		return n.durability.publishedCertificate
+	}
+	return n.durability.certificate
+}
+
 // WaitDurable makes the requested prefix stable on a voting majority. A returned
 // error does not undo an already acknowledged asynchronous transaction.
 func (n *Node) WaitDurable(ctx context.Context, token DurabilityToken) error {
@@ -279,6 +288,16 @@ func (n *Node) WaitDurable(ctx context.Context, token DurabilityToken) error {
 	}
 	if token.Cluster != n.cluster {
 		return ErrHistory
+	}
+	if token.Index > 0 && token.Term > 0 {
+		var entry raft.Log
+		if err := n.store.GetLog(token.Index, &entry); err == nil && entry.Term != token.Term {
+			return ErrHistory
+		} else if err != nil && errors.Is(err, raft.ErrLogNotFound) {
+			if cert := n.currentPublishedCertificate(); cert != nil && cert.Body.Index == token.Index && cert.Body.Term != token.Term {
+				return ErrHistory
+			}
+		}
 	}
 	if token.Index <= n.durableIndex() {
 		return nil
@@ -291,6 +310,12 @@ func (n *Node) WaitDurable(ctx context.Context, token DurabilityToken) error {
 	}
 	if token.Index > n.durableIndex() {
 		return fmt.Errorf("token is ahead of the durable prefix")
+	}
+	if token.Index > 0 && token.Term > 0 {
+		var entry raft.Log
+		if err := n.store.GetLog(token.Index, &entry); err == nil && entry.Term != token.Term {
+			return ErrHistory
+		}
 	}
 	return nil
 }
@@ -427,7 +452,7 @@ func (n *Node) sealDurable(ctx context.Context, snapshot, force bool) error {
 	}()
 	r := n.raftNode()
 	term := r.CurrentTerm()
-	value, _ := json.Marshal(command{Version: 1, Kind: "fence"})
+	value, _ := json.Marshal(command{Version: 1, Kind: "fence", Seal: true})
 	future := r.Apply(value, n.config.OperationTimeout)
 	if err := n.wait(ctx, future); err != nil {
 		return err
@@ -503,7 +528,13 @@ func (n *Node) sealDurable(ctx context.Context, snapshot, force bool) error {
 		err     error
 	}
 	responses := make(chan result, len(body.Peers))
-	requestCtx, cancel := context.WithCancel(ctx)
+	var requestCtx context.Context
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && n.config.OperationTimeout > 0 {
+		requestCtx, cancel = context.WithTimeout(ctx, n.config.OperationTimeout)
+	} else {
+		requestCtx, cancel = context.WithCancel(ctx)
+	}
 	defer cancel()
 	for _, member := range body.Configuration.Servers {
 		if member.Suffrage != raft.Voter {
@@ -564,7 +595,11 @@ func (n *Node) sealDurable(ctx context.Context, snapshot, force bool) error {
 					remoteVoters++
 					go func() { published <- n.postJSON(requestCtx, p.Control, "/v1/durability/publish", certificate, nil) }()
 				} else {
-					go func() { _ = n.postJSON(requestCtx, p.Control, "/v1/durability/publish", certificate, nil) }()
+					go func() {
+						nvCtx, nvCancel := context.WithTimeout(n.ctx, n.config.OperationTimeout)
+						defer nvCancel()
+						_ = n.postJSON(nvCtx, p.Control, "/v1/durability/publish", certificate, nil)
+					}()
 				}
 				break
 			}

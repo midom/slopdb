@@ -75,6 +75,192 @@ type LSMTree struct {
 	bloomMisses atomic.Int64
 	cacheHits   atomic.Int64
 	cacheMisses atomic.Int64
+
+	filePinMu   sync.Mutex
+	filePins    map[uint64]*filePin
+	deferUnlink int
+}
+
+type filePin struct {
+	refs     int
+	obsolete bool
+	entry    *cacheEntry // pinned open descriptor for unlinked files still used by older readViews
+	unlinked bool
+}
+
+func (l *LSMTree) pinViewFiles(files []viewFile) {
+	if len(files) == 0 {
+		return
+	}
+	l.filePinMu.Lock()
+	if l.filePins == nil {
+		l.filePins = make(map[uint64]*filePin)
+	}
+	for _, slot := range files {
+		p := l.filePins[slot.meta.Number]
+		if p == nil {
+			p = &filePin{}
+			l.filePins[slot.meta.Number] = p
+		}
+		p.refs++
+	}
+	l.filePinMu.Unlock()
+}
+
+func (l *LSMTree) acquireViewFile(number uint64) (*cacheEntry, error) {
+	l.filePinMu.Lock()
+	if p := l.filePins[number]; p != nil && p.entry != nil {
+		entry := p.entry
+		entry.refs.Add(1)
+		l.filePinMu.Unlock()
+		return entry, nil
+	}
+	l.filePinMu.Unlock()
+	return l.tableCache.acquire(number)
+}
+
+func (l *LSMTree) unpinViewFiles(files []viewFile) {
+	if len(files) == 0 {
+		return
+	}
+	var toRelease []*cacheEntry
+	var toRemove []uint64
+	l.filePinMu.Lock()
+	for _, slot := range files {
+		num := slot.meta.Number
+		p := l.filePins[num]
+		if p == nil {
+			continue
+		}
+		p.refs--
+		if p.refs <= 0 {
+			if p.obsolete && !p.unlinked && l.deferUnlink > 0 {
+				continue
+			}
+			delete(l.filePins, num)
+			if p.entry != nil {
+				toRelease = append(toRelease, p.entry)
+			}
+			if p.obsolete && !p.unlinked {
+				toRemove = append(toRemove, num)
+			}
+		}
+	}
+	l.filePinMu.Unlock()
+	for _, entry := range toRelease {
+		l.tableCache.release(entry)
+	}
+	for _, num := range toRemove {
+		l.tableCache.evict(num)
+		_ = os.Remove(filepath.Join(l.dir, fmt.Sprintf("%d.sst", num)))
+	}
+}
+
+func (l *LSMTree) retireFiles(files []*FileMetaData) {
+	if len(files) == 0 {
+		return
+	}
+	var needPin []uint64
+	var toRemove []uint64
+	l.filePinMu.Lock()
+	for _, f := range files {
+		num := f.Number
+		p := l.filePins[num]
+		if p != nil && p.refs > 0 {
+			p.obsolete = true
+			if l.deferUnlink == 0 {
+				needPin = append(needPin, num)
+			}
+			continue
+		}
+		if l.deferUnlink > 0 {
+			if p == nil {
+				p = &filePin{}
+				l.filePins[num] = p
+			}
+			p.obsolete = true
+			continue
+		}
+		delete(l.filePins, num)
+		toRemove = append(toRemove, num)
+	}
+	l.filePinMu.Unlock()
+
+	for _, num := range needPin {
+		entry, err := l.tableCache.acquire(num)
+		if err != nil {
+			continue
+		}
+		l.filePinMu.Lock()
+		p := l.filePins[num]
+		if p != nil && p.refs > 0 && l.deferUnlink == 0 {
+			p.entry = entry
+			p.unlinked = true
+			l.filePinMu.Unlock()
+			l.tableCache.evict(num)
+			_ = os.Remove(filepath.Join(l.dir, fmt.Sprintf("%d.sst", num)))
+			continue
+		}
+		l.filePinMu.Unlock()
+		l.tableCache.release(entry)
+		if p == nil || p.refs <= 0 {
+			l.tableCache.evict(num)
+			_ = os.Remove(filepath.Join(l.dir, fmt.Sprintf("%d.sst", num)))
+		}
+	}
+	for _, num := range toRemove {
+		l.tableCache.evict(num)
+		_ = os.Remove(filepath.Join(l.dir, fmt.Sprintf("%d.sst", num)))
+	}
+}
+
+func (l *LSMTree) holdUnlinks() {
+	l.filePinMu.Lock()
+	l.deferUnlink++
+	l.filePinMu.Unlock()
+}
+
+func (l *LSMTree) releaseUnlinks() {
+	var toRemove []uint64
+	l.filePinMu.Lock()
+	l.deferUnlink--
+	if l.deferUnlink == 0 {
+		for num, p := range l.filePins {
+			if p.obsolete && p.refs <= 0 && !p.unlinked {
+				delete(l.filePins, num)
+				toRemove = append(toRemove, num)
+			}
+		}
+	}
+	l.filePinMu.Unlock()
+	for _, num := range toRemove {
+		l.tableCache.evict(num)
+		_ = os.Remove(filepath.Join(l.dir, fmt.Sprintf("%d.sst", num)))
+	}
+}
+
+func (l *LSMTree) cleanupObsoleteFiles() {
+	var toRelease []*cacheEntry
+	var toRemove []uint64
+	l.filePinMu.Lock()
+	for num, p := range l.filePins {
+		if p.obsolete && p.refs <= 0 {
+			delete(l.filePins, num)
+			if p.entry != nil {
+				toRelease = append(toRelease, p.entry)
+			}
+			if !p.unlinked {
+				toRemove = append(toRemove, num)
+			}
+		}
+	}
+	l.filePinMu.Unlock()
+	for _, entry := range toRelease {
+		l.tableCache.release(entry)
+	}
+	for _, num := range toRemove {
+		_ = os.Remove(filepath.Join(l.dir, fmt.Sprintf("%d.sst", num)))
+	}
 }
 
 func NewLSMTree(dir string, opt *Options) (*LSMTree, error) {
@@ -236,13 +422,14 @@ func NewLSMTree(dir string, opt *Options) (*LSMTree, error) {
 			if reader.maxSeq > lsm.seqNum {
 				lsm.seqNum = reader.maxSeq
 			}
-			f.hasRangeDeletes = len(reader.rangeDeletes) > 0
+			f.populateFromReader(reader)
 		}
 	}
 	lsm.tableSeq = lsm.seqNum
 	if err := lsm.replayWALFiles(dir); err != nil {
 		return fail(fmt.Errorf("failed to replay WAL: %w", err))
 	}
+	lsm.published.Store(lsm.seqNum)
 	// Make recovered records durable before retiring their original WALs. Without
 	// WAL fsync, checkpoint to SSTables rather than replace them with an unsynced WAL.
 	if lsm.mem.ApproximateSize() > 0 && (opt.DisableWAL || opt.DisableWALSync) {
@@ -258,19 +445,22 @@ func NewLSMTree(dir string, opt *Options) (*LSMTree, error) {
 		if err := lsm.ensureWAL(); err != nil {
 			return fail(err)
 		}
+		walPath := filepath.Join(dir, fmt.Sprintf("WAL-%d.log", lsm.walFileNum))
 		iter := lsm.mem.NewIterator()
 		for iter.Valid() {
 			k := iter.Key()
 			if err := lsm.wal.AddRecord(EncodeWALRecord(k.OpType, k.UserKey, iter.Value(), k.SeqNum)); err != nil {
 				iter.Close()
-				lsm.wal.Close()
+				_ = lsm.wal.Close()
+				_ = os.Remove(walPath)
 				return fail(err)
 			}
 			iter.Next()
 		}
 		iter.Close()
 		if err := lsm.syncWAL(); err != nil {
-			lsm.wal.Close()
+			_ = lsm.wal.Close()
+			_ = os.Remove(walPath)
 			return fail(err)
 		}
 	}
@@ -280,7 +470,6 @@ func NewLSMTree(dir string, opt *Options) (*LSMTree, error) {
 		}
 	}
 
-	lsm.published.Store(lsm.seqNum)
 	lsm.mu.Lock()
 	err = lsm.publishViewLocked()
 	lsm.mu.Unlock()
@@ -334,7 +523,8 @@ func (l *LSMTree) recoverFromDirectory(dir string) ([maxLevels][]*FileMetaData, 
 				return levels, maxNum, fmt.Errorf("recover SSTable %s: %w", e.Name(), err)
 			}
 			meta := &FileMetaData{Number: num, FileSize: reader.fileSize, Smallest: reader.meta.Smallest,
-				Largest: reader.meta.Largest, hasRangeDeletes: len(reader.rangeDeletes) > 0, AllowedSeeks: int32(l.opt.MaxSeekCompaction)}
+				Largest: reader.meta.Largest, AllowedSeeks: int32(l.opt.MaxSeekCompaction)}
+			meta.populateFromReader(reader)
 			levels[0] = append(levels[0], meta)
 		}
 	}
@@ -548,13 +738,14 @@ func (l *LSMTree) ensureWAL() error {
 	if l.wal != nil {
 		return nil
 	}
-	l.walFileNum = l.fileNum
+	num := l.fileNum
 	l.fileNum++
-	walPath := filepath.Join(l.dir, fmt.Sprintf("WAL-%d.log", l.walFileNum))
+	walPath := filepath.Join(l.dir, fmt.Sprintf("WAL-%d.log", num))
 	wal, err := NewWalWriter(walPath)
 	if err != nil {
 		return err
 	}
+	l.walFileNum = num
 	l.wal = wal
 	wal.stats = &l.walStats
 	return nil
@@ -614,12 +805,20 @@ func (l *LSMTree) oldestSnapshotLocked() uint64 {
 func retainVersions(kvs []KeyValue, oldest uint64) []KeyValue {
 	out := kvs[:0]
 	var key []byte
+	var prev InternalKey
+	havePrev := false
 	below := false
 	for _, kv := range kvs {
 		if !bytes.Equal(key, kv.Key.UserKey) {
 			key = kv.Key.UserKey
 			below = false
+			havePrev = false
 		}
+		if havePrev && prev.SeqNum == kv.Key.SeqNum && prev.OpType == kv.Key.OpType {
+			continue
+		}
+		prev = kv.Key
+		havePrev = true
 		if kv.Key.OpType == kTypeRangeDelete {
 			out = append(out, kv)
 			continue
@@ -750,20 +949,32 @@ func readPointWithWorkspaceMode(view *readView, key []byte, snapshot, since uint
 		return nil, false, version, nil
 	}
 	if (!found || best.Key.SeqNum <= view.tableSeq) && rangeSeq <= view.tableSeq {
+		var bloomHits, bloomMisses *atomic.Int64
+		if view.lsm != nil {
+			bloomHits, bloomMisses = &view.lsm.bloomHits, &view.lsm.bloomMisses
+		}
 		visit := func(slot viewFile) error {
-			f, entry := slot.meta, slot.entry
+			f := slot.meta
 			// A table cannot replace this point version or delete it with a range
 			// tombstone when all of its records are at or below the winning sequence.
-			if found && entry.reader.maxSeq <= best.Key.SeqNum {
+			if found && f.maxSeq <= best.Key.SeqNum {
 				return nil
 			}
-			if len(entry.reader.rangeDeletes) == 0 && (bytes.Compare(key, f.Smallest.UserKey) < 0 || bytes.Compare(key, f.Largest.UserKey) > 0) {
+			if versionOnly && f.maxSeq <= since {
 				return nil
 			}
-			if versionOnly && entry.reader.maxSeq <= since {
+			if rd := f.rangeDeleteSeq(key, snapshot); rd > rangeSeq {
+				rangeSeq = rd
+			}
+			if bytes.Compare(key, f.Smallest.UserKey) < 0 || bytes.Compare(key, f.Largest.UserKey) > 0 {
 				return nil
 			}
-			kv, ok, rd, err := entry.reader.pointLookup(key, snapshot, workspace)
+			entry, err := view.acquireFile(f.Number)
+			if err != nil {
+				return err
+			}
+			kv, ok, rd, err := entry.reader.pointLookupWithStats(key, snapshot, workspace, bloomHits, bloomMisses)
+			view.cache.release(entry)
 			if err != nil {
 				return err
 			}
@@ -774,7 +985,14 @@ func readPointWithWorkspaceMode(view *readView, key []byte, snapshot, since uint
 			if len(files) == 0 {
 				continue
 			}
-			if view.ordered[level] && !view.hasRanges[level] {
+			if view.ordered[level] {
+				for _, rslot := range view.rangeFiles[level] {
+					if rslot.meta.maxSeq > rangeSeq && (!versionOnly || rslot.meta.maxSeq > since) {
+						if rd := rslot.meta.rangeDeleteSeq(key, snapshot); rd > rangeSeq {
+							rangeSeq = rd
+						}
+					}
+				}
 				index := sort.Search(len(files), func(i int) bool { return bytes.Compare(files[i].meta.Largest.UserKey, key) >= 0 })
 				if index < len(files) {
 					if err := visit(files[index]); err != nil {
@@ -879,6 +1097,7 @@ func (l *LSMTree) makeRoomForWrite() error {
 	}
 	l.imm = l.mem
 	l.flushWALNum = l.walFileNum
+	l.walFileNum = 0
 	l.mem = newMemTableSized(l.opt.WriteBufferSize, l.opt.HashMemTable)
 	if err := l.publishViewLocked(); err != nil {
 		// Rotation already changed the writer's memtable. Stop writes rather
@@ -930,11 +1149,12 @@ func (l *LSMTree) scheduleCompaction(_ int) {
 			l.compacting[f.Number] = true
 		}
 		oldest := l.oldestSnapshotLocked()
+		dropTombstones := !l.hasLowerOverlapLocked(level+1, inputs)
 		l.compactions++
 		l.compactionWg.Add(1)
-		go func(level int, inputs []*FileMetaData, oldest uint64) {
+		go func(level int, inputs []*FileMetaData, oldest uint64, dropTombstones bool) {
 			defer l.compactionWg.Done()
-			output, err := l.buildCompaction(inputs, oldest, level+1)
+			output, err := l.buildCompaction(inputs, oldest, level+1, dropTombstones)
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			if err == nil {
@@ -949,7 +1169,7 @@ func (l *LSMTree) scheduleCompaction(_ int) {
 			l.compactions--
 			l.cond.Broadcast()
 			l.scheduleCompaction(0)
-		}(level, inputs, oldest)
+		}(level, inputs, oldest, dropTombstones)
 	}
 }
 func (l *LSMTree) pickCompactionLocked() (int, []*FileMetaData) {
@@ -1000,10 +1220,11 @@ func (l *LSMTree) compactLevelLocked(level int) error {
 	}
 	inputs := l.compactionInputsLocked(level)
 	oldest := l.oldestSnapshotLocked()
+	dropTombstones := !l.hasLowerOverlapLocked(level+1, inputs)
 	// Input files stay live until installation. New snapshots have sequences
 	// at least as new as this cutoff; concurrent flushes only append files.
 	l.mu.Unlock()
-	output, err := l.buildCompaction(inputs, oldest, level+1)
+	output, err := l.buildCompaction(inputs, oldest, level+1, dropTombstones)
 	l.mu.Lock()
 	if err != nil {
 		return err
@@ -1064,10 +1285,7 @@ func (l *LSMTree) installCompactionToLevelLocked(inputs, output []*FileMetaData,
 	if err := l.publishViewLocked(); err != nil {
 		return err
 	}
-	for _, f := range inputs {
-		l.tableCache.evict(f.Number)
-		os.Remove(filepath.Join(l.dir, fmt.Sprintf("%d.sst", f.Number)))
-	}
+	l.retireFiles(inputs)
 	l.completedCompactions.Add(1)
 	for _, f := range inputs {
 		l.compactionInputBytes.Add(int64(f.FileSize))
@@ -1138,6 +1356,7 @@ func (l *LSMTree) writeTable(kvs []KeyValue, options *Options, num uint64) (*Fil
 	l.tableCache.install(num, reader)
 	meta.Number = num
 	meta.AllowedSeeks = int32(l.opt.MaxSeekCompaction)
+	meta.populateFromReader(reader)
 	return &meta, nil
 }
 
@@ -1209,13 +1428,14 @@ func (l *LSMTree) replayWALFiles(dir string) error {
 		}
 		return number(walFiles[i]) < number(walFiles[j])
 	})
-	for _, wf := range walFiles {
+	for i, wf := range walFiles {
 		seq, err := l.replayOneWAL(dir, wf)
 		if seq > l.seqNum {
 			l.seqNum = seq
 		}
-		// A crash can leave only the final record incomplete. CRC errors are fatal.
-		if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		// A crash can leave only the final record of the last WAL incomplete.
+		// Truncation in earlier sealed WALs or CRC/IO errors are fatal.
+		if err != nil && !(i == len(walFiles)-1 && errors.Is(err, io.ErrUnexpectedEOF)) {
 			return err
 		}
 	}
@@ -1294,6 +1514,11 @@ func (l *LSMTree) flushMemTableSync() error {
 
 	if len(kvs) == 0 {
 		l.imm = nil
+		walNum := l.flushWALNum
+		l.flushWALNum = 0
+		if walNum != 0 {
+			return os.Remove(filepath.Join(l.dir, fmt.Sprintf("WAL-%d.log", walNum)))
+		}
 		return nil
 	}
 	meta, err := l.writeTableLocked(kvs, 0)
@@ -1314,8 +1539,10 @@ func (l *LSMTree) flushMemTableSync() error {
 	}
 	l.completedFlushes.Add(1)
 	l.flushOutputBytes.Add(int64(meta.FileSize))
-	if l.flushWALNum != 0 {
-		return os.Remove(filepath.Join(l.dir, fmt.Sprintf("WAL-%d.log", l.flushWALNum)))
+	walNum := l.flushWALNum
+	l.flushWALNum = 0
+	if walNum != 0 {
+		return os.Remove(filepath.Join(l.dir, fmt.Sprintf("WAL-%d.log", walNum)))
 	}
 	return nil
 }
@@ -1348,24 +1575,30 @@ func (l *LSMTree) Close() error {
 	defer close(l.closeDone)
 	err := l.bgErr
 	if l.wal != nil {
-		if e := l.syncWAL(); err == nil {
-			err = e
+		if l.opt.SyncOnClose {
+			if e := l.syncWAL(); err == nil {
+				err = e
+			}
 		}
 		if e := l.wal.Close(); err == nil {
 			err = e
 		}
 		l.wal = nil
 	}
-	if err == nil && l.imm == nil && l.mem.ApproximateSize() > 0 {
+	flushed := false
+	if err == nil && l.imm == nil && l.mem.ApproximateSize() > 0 && (l.opt.SyncOnClose || !l.opt.DisableWAL) {
 		l.imm = l.mem
 		l.flushWALNum = l.walFileNum
+		l.walFileNum = 0
 		l.mem = newMemTableSized(l.opt.WriteBufferSize, l.opt.HashMemTable)
 		err = l.flushMemTableSync()
+		flushed = true
 	}
-	if err == nil {
+	if err == nil && (l.opt.SyncOnClose || flushed) {
 		err = l.saveManifest()
 	}
 	l.tableCache.close()
+	l.cleanupObsoleteFiles()
 	if l.lockFile != nil {
 		l.lockFile.Close()
 		// Closing the descriptor releases the OS lock; never unlink its inode.

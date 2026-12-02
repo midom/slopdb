@@ -23,7 +23,7 @@ func (it *BlockIterator) resetReusableBlock() {
 	if size > iteratorScratchLimit {
 		key, scan, positions = nil, nil, nil
 	}
-	*it = BlockIterator{reuseKey: true, key: key[:0], reverseKeyScratch: scan[:0], reverseEntries: positions[:0]}
+	*it = BlockIterator{reuseKey: true, dataBlock: it.dataBlock, key: key[:0], reverseKeyScratch: scan[:0], reverseEntries: positions[:0]}
 }
 
 // Reverse positions own their keys. Keep the restart cache only while its
@@ -77,7 +77,6 @@ func (it *levelIterator) ValueInto(dst []byte) []byte {
 }
 func (it *maxSeqIter) ValueInto(dst []byte) []byte        { return IteratorValueInto(it.inner, dst) }
 func (it *fileIterator) ValueInto(dst []byte) []byte      { return IteratorValueInto(it.iter, dst) }
-func (it *viewTableIterator) ValueInto(dst []byte) []byte { return IteratorValueInto(it.Iterator, dst) }
 func (it *boundedIterator) ValueInto(dst []byte) []byte {
 	if !it.Valid() {
 		return dst[:0]
@@ -191,13 +190,20 @@ func (m *mergeIterator) visibleReusable(reverse bool) {
 		// movement. Do not retain it behind a subsequently selected small row.
 		if cap(m.groupScratch)+cap(m.valueScratch) > iteratorScratchLimit && len(m.groupScratch)+len(m.valueScratch) <= iteratorScratchLimit {
 			keyCopy := make([]byte, len(m.groupScratch))
-			valueCopy := make([]byte, len(m.valueScratch))
 			copy(keyCopy, m.groupScratch)
-			copy(valueCopy, m.valueScratch)
+			var valueCopy []byte
+			if !m.keysOnly {
+				valueCopy = make([]byte, len(m.valueScratch))
+				copy(valueCopy, m.valueScratch)
+			}
 			m.groupScratch, m.valueScratch = keyCopy, valueCopy
 			best.UserKey = keyCopy
 		}
-		m.lastKey, m.lastVal = best, m.valueScratch
+		if m.keysOnly {
+			m.lastKey, m.lastVal = best, nil
+		} else {
+			m.lastKey, m.lastVal = best, m.valueScratch
+		}
 		m.valid, m.afterEnd = true, false
 		return
 	}

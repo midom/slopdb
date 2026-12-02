@@ -12,6 +12,12 @@ import (
 	"slopdb/sql"
 )
 
+const (
+	maxNamedLocksPerOwner = 1024
+	maxNamedLocksGlobal   = 65536
+	maxNamedLockSeconds   = float64(math.MaxInt64/2) / float64(time.Second)
+)
+
 type namedLock struct {
 	owner uint32
 	count uint64
@@ -79,10 +85,14 @@ func (l *namedLocks) call(ctx context.Context, owner uint32, operation string, a
 		default:
 			return sql.NewNullValue(), fmt.Errorf("GET_LOCK timeout must be numeric")
 		}
-		if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 || seconds > float64(math.MaxInt64)/float64(time.Second) {
+		if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 || seconds > maxNamedLockSeconds {
 			return sql.NewNullValue(), fmt.Errorf("invalid GET_LOCK timeout")
 		}
-		timer = time.NewTimer(time.Duration(seconds * float64(time.Second)))
+		dur := time.Duration(seconds * float64(time.Second))
+		if dur < 0 {
+			return sql.NewNullValue(), fmt.Errorf("invalid GET_LOCK timeout")
+		}
+		timer = time.NewTimer(dur)
 		defer timer.Stop()
 		timeout = timer.C
 	}
@@ -126,6 +136,22 @@ func (l *namedLocks) call(ctx context.Context, owner uint32, operation string, a
 			return sql.NewIntValue(1), nil
 		case "GET_LOCK":
 			if !exists || lock.owner == owner {
+				if !exists {
+					if len(l.held) >= maxNamedLocksGlobal {
+						l.mu.Unlock()
+						return sql.NewNullValue(), fmt.Errorf("too many active named locks")
+					}
+					owned := 0
+					for _, held := range l.held {
+						if held.owner == owner {
+							owned++
+						}
+					}
+					if owned >= maxNamedLocksPerOwner {
+						l.mu.Unlock()
+						return sql.NewNullValue(), fmt.Errorf("too many named locks held by session")
+					}
+				}
 				lock.owner = owner
 				lock.count++
 				l.held[name] = lock

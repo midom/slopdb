@@ -440,7 +440,7 @@ func (s *Schema) candidateKeyAvailable(info *TableInfo, columns []string) bool {
 		}
 	}
 	for _, idx := range s.indexes {
-		if idx.Table == info.Name && idx.IsUnique && candidateColumns(columns, idx.columnNames()) {
+		if idx.Table == info.Name && idx.IsUnique && !idx.hasPrefixes() && candidateColumns(columns, idx.columnNames()) {
 			return true
 		}
 	}

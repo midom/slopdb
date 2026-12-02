@@ -119,6 +119,15 @@ func (s *Stmt) QueryContext(ctx context.Context, args ...any) (*Rows, error) {
 	if s.session != nil {
 		return s.session.queryRows(ctx, "", s, args, s.bound, false)
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.db.defaultGate.LockContext(ctx); err != nil {
+		return nil, err
+	}
+	path := s.db.schema.SessionSearchPath()
+	s.db.defaultGate.Unlock()
+	ctx = sql.WithNamespaceSearchPath(ctx, path)
 	session, err := s.db.newSessionContext(ctx)
 	if err != nil {
 		return nil, err
@@ -185,6 +194,11 @@ func (s *Session) queryRowsParsed(ctx context.Context, query string, prepared *S
 				err = s.db.finishManagedCall(s.schema, ctx, err, false)
 				_ = s.finishTransactionAbort(err)
 			}
+		}
+		if bound && !s.schema.InTransaction() {
+			s.db.mu.Lock()
+			s.closeLocked()
+			s.db.mu.Unlock()
 		}
 		finishActivity.end()
 		s.clearActive()
@@ -273,6 +287,7 @@ func (s *Session) queryRowsParsed(ctx context.Context, query string, prepared *S
 		release()
 		return nil, err
 	}
+	unresolvedStmt := statements[0]
 	statements[0], err = s.schema.ResolveNamespaces(statements[0])
 	if err != nil {
 		release()
@@ -335,7 +350,10 @@ func (s *Session) queryRowsParsed(ctx context.Context, query string, prepared *S
 		}
 	}
 	if rows.cursor == nil {
-		result, execErr := s.db.execStatements(context.WithValue(ctx, reuseReadSnapshotKey{}, true), statements, s.schema, bound, lockTimeout)
+		// Pass the original unresolved statement directly to execAdmittedStatementsInto
+		// so neither replication admission nor ResolveNamespaces runs twice.
+		statements[0] = unresolvedStmt
+		result, execErr := s.db.execAdmittedStatementsInto(context.WithValue(ctx, reuseReadSnapshotKey{}, true), statements, s.schema, bound, lockTimeout, nil, nil)
 		if execErr != nil {
 			release()
 			return nil, execErr

@@ -468,6 +468,8 @@ func (s *Schema) AlterTable(a *AlterTableStmt) error {
 			for i, v := range values {
 				if info.binaryColumn(g[i]) {
 					v.Binary = true
+				} else if col := info.columnCollation(g[i]); col != "" {
+					v.Collation = col
 				}
 				buf = s.appendValueIdentity(buf, v)
 			}

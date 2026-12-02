@@ -145,6 +145,7 @@ type Schema struct {
 	selectValues         map[string]storage.PointValue
 	selectValueBytes     int
 	likePatterns         map[likePatternKey]likePattern
+	regexpPatterns       map[string]*regexp.Regexp
 	mysqlRegexpPrograms  map[string]*mysqlRegexpProgram
 	fulltextQueries      map[string]*fulltextQuery
 	fulltextBindings     map[*FuncCallExpr]fulltextBinding
@@ -6989,15 +6990,29 @@ func (s *Schema) evalBinary(e *BinaryExpr, row map[string]Value) (Value, error) 
 				return NewNullValue(), fmt.Errorf("IN subquery must return one column")
 			}
 			membership := s.membership(rs)
-			found := membership.values[string(s.appendEqualityKey(nil, lv))]
-			if s.expressionMySQL() {
-				found = false
-				for _, candidate := range rs.Rows {
-					v := candidate[rs.Columns[0].Name]
-					if !v.Null && s.valueCompare(lv, v) == 0 {
-						found = true
-						break
+			found := false
+			if !lv.Null {
+				if s.expressionMySQL() {
+					// Fast path: use membership hash when types don't need MySQL mixed
+					// string/number coercion, otherwise check with MySQL valueCompare.
+					found = membership.values[string(s.appendEqualityKey(nil, lv))]
+					if !found && (isNumeric(lv) || lv.Type == ColText || lv.Type == ColBlob) {
+						for _, candidate := range rs.Rows {
+							v := candidate[rs.Columns[0].Name]
+							if v.Null {
+								continue
+							}
+							if isNumeric(lv) == isNumeric(v) {
+								continue // same numeric/string class already checked by hash
+							}
+							if s.valueCompare(lv, v) == 0 {
+								found = true
+								break
+							}
+						}
 					}
+				} else {
+					found = membership.values[string(s.appendEqualityKey(nil, lv))]
 				}
 			}
 			if !lv.Null && found {
@@ -7016,7 +7031,7 @@ func (s *Schema) evalBinary(e *BinaryExpr, row map[string]Value) (Value, error) 
 		}
 
 		return NewNullValue(), nil
-	case "LIKE":
+	case "LIKE", "ILIKE":
 		lv, err := s.evalExpr(e.Left, row)
 		if err != nil {
 			return NewNullValue(), err
@@ -7028,11 +7043,11 @@ func (s *Schema) evalBinary(e *BinaryExpr, row map[string]Value) (Value, error) 
 		if lv.Null || rv.Null {
 			return NewNullValue(), nil
 		}
-		if s.matchLikeValues(lv, rv, e.Escape) {
+		if s.matchLikeValuesForceInsensitive(lv, rv, e.Escape, e.Op == "ILIKE") {
 			return NewIntValue(1), nil
 		}
 		return NewIntValue(0), nil
-	case "NOT LIKE":
+	case "NOT LIKE", "NOT ILIKE":
 		lv, err := s.evalExpr(e.Left, row)
 		if err != nil {
 			return NewNullValue(), err
@@ -7044,7 +7059,7 @@ func (s *Schema) evalBinary(e *BinaryExpr, row map[string]Value) (Value, error) 
 		if lv.Null || rv.Null {
 			return NewNullValue(), nil
 		}
-		if s.matchLikeValues(lv, rv, e.Escape) {
+		if s.matchLikeValuesForceInsensitive(lv, rv, e.Escape, e.Op == "NOT ILIKE") {
 			return NewIntValue(0), nil
 		}
 		return NewIntValue(1), nil
@@ -7061,10 +7076,21 @@ func (s *Schema) evalBinary(e *BinaryExpr, row map[string]Value) (Value, error) 
 		if strings.Contains(e.Op, "GLOB") {
 			matched = globMatch(left.String(), right.String())
 		} else {
-			matched, err = regexp.MatchString(right.String(), left.String())
-			if err != nil {
-				return NewNullValue(), err
+			pattern := right.String()
+			re := s.regexpPatterns[pattern]
+			if re == nil {
+				re, err = regexp.Compile(pattern)
+				if err != nil {
+					return NewNullValue(), err
+				}
+				if len(s.regexpPatterns) < 1024 {
+					if s.regexpPatterns == nil {
+						s.regexpPatterns = make(map[string]*regexp.Regexp)
+					}
+					s.regexpPatterns[pattern] = re
+				}
 			}
+			matched = re.MatchString(left.String())
 		}
 		if strings.HasPrefix(e.Op, "NOT ") {
 			matched = !matched
@@ -7461,6 +7487,9 @@ func (s *Schema) appendValueIdentity(buf []byte, v Value) []byte {
 }
 
 func appendValueIdentity(buf []byte, v Value) []byte {
+	if v.Null {
+		return appendValue(buf, v)
+	}
 	if v.Type == ColJSON {
 		v.Text = string(jsonSortKey(v.Text))
 	}
@@ -7484,12 +7513,32 @@ func appendValueIdentity(buf []byte, v Value) []byte {
 			} else if scale == 0 && n.Sign() >= 0 && n.BitLen() <= 64 {
 				v = NewUnsignedValue(n.Uint64())
 			} else {
-				v.Text = decimalText(n, scale)
+				// Canonical reduced rational matches finite ColReal values that compare equal.
+				v.Text = new(big.Rat).SetFrac(n, decimalPower(scale)).RatString()
 			}
 		}
 	}
-	if !v.Null && v.Type == ColReal && v.Real >= math.MinInt64 && v.Real < 9223372036854775808.0 && v.Real == math.Trunc(v.Real) {
-		v = NewIntValue(int64(v.Real))
+	if v.Type == ColReal {
+		if v.Real == 0 {
+			v = NewIntValue(0)
+		} else if !math.IsNaN(v.Real) && !math.IsInf(v.Real, 0) {
+			if v.Real >= math.MinInt64 && v.Real < 9223372036854775808.0 && v.Real == math.Trunc(v.Real) {
+				v = NewIntValue(int64(v.Real))
+			} else if r := new(big.Rat).SetFloat64(v.Real); r != nil {
+				if r.IsInt() {
+					n := r.Num()
+					if n.IsInt64() {
+						v = NewIntValue(n.Int64())
+					} else if n.Sign() >= 0 && n.BitLen() <= 64 {
+						v = NewUnsignedValue(n.Uint64())
+					} else {
+						v = Value{Type: ColDecimal, Text: r.RatString()}
+					}
+				} else {
+					v = Value{Type: ColDecimal, Text: r.RatString()}
+				}
+			}
+		}
 	}
 	return appendValue(buf, v)
 }

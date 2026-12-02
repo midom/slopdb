@@ -191,8 +191,44 @@ func (c *blockCache) addReader(key blockCacheKey, reader *BlockReader) {
 		}
 		return
 	}
+	before := s.used
+	evictOne := func() bool {
+		victim := s.lru.Back()
+		if c.policy == BlockCacheCLOCK {
+			victim = s.clockVictim()
+		}
+		if victim == 0 {
+			return false
+		}
+		v := int(victim - 1)
+		s.used -= int(s.arena.word(v + 16))
+		delete(s.blocks, s.arena.cacheKey(v))
+		s.lru.Remove(victim)
+		if s.lru.Len() == 0 {
+			s.hand = 0
+		} else if s.hand == victim {
+			s.hand = s.lru.Front()
+		}
+		s.arena.release(v)
+		s.evicted = true
+		return true
+	}
+	for s.used+len(data) > s.capacity {
+		if !evictOne() {
+			break
+		}
+	}
 	stored, off, ok := s.arena.allocate(len(data))
+	for !ok && s.lru.Len() > 0 {
+		if !evictOne() {
+			break
+		}
+		stored, off, ok = s.arena.allocate(len(data))
+	}
 	if !ok {
+		if delta := s.used - before; delta != 0 {
+			c.used.Add(int64(delta))
+		}
 		s.admissionSkips.Add(1)
 		return
 	}
@@ -209,27 +245,6 @@ func (c *blockCache) addReader(key blockCacheKey, reader *BlockReader) {
 		reader.decodeBuffer = nil
 	}
 	reader.arena, reader.arenaOffset = s.arena, off
-	before := s.used
-	for s.used+len(stored) > s.capacity {
-		victim := s.lru.Back()
-		if c.policy == BlockCacheCLOCK {
-			victim = s.clockVictim()
-		}
-		if victim == 0 {
-			panic("block cache budget has no eviction victim")
-		}
-		v := int(victim - 1)
-		s.used -= int(s.arena.word(v + 16))
-		delete(s.blocks, s.arena.cacheKey(v))
-		s.lru.Remove(victim)
-		if s.lru.Len() == 0 {
-			s.hand = 0
-		} else if s.hand == victim {
-			s.hand = s.lru.Front()
-		}
-		s.arena.release(v)
-		s.evicted = true
-	}
 	link := uint64(off + 1)
 	if c.policy == BlockCacheCLOCK {
 		s.lru.PushBack(link)

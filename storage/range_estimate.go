@@ -65,6 +65,7 @@ func (l *LSMTree) estimateRange(ctx context.Context, lower, upper []byte, snapsh
 		snapshot = committed
 	}
 	e := rangeEstimator{ctx: ctx, view: view, snapshot: snapshot, countRows: countRows, rng: rand.New(rand.NewSource(rand.Int63()))}
+	defer e.workspace.releaseBlocks()
 	for _, mem := range []*MemTable{view.mem, view.imm} {
 		if mem == nil {
 			continue
@@ -84,7 +85,12 @@ func (l *LSMTree) estimateRange(ctx context.Context, lower, upper []byte, snapsh
 		if lower != nil && bytes.Compare(slot.meta.Largest.UserKey, lower) < 0 || upper != nil && bytes.Compare(slot.meta.Smallest.UserKey, upper) >= 0 {
 			continue
 		}
-		size, rows, values, blocks, err := e.table(slot.entry.reader, lower, upper)
+		entry, err := view.acquireFile(slot.meta.Number)
+		if err != nil {
+			return RangeEstimate{}, fmt.Errorf("estimate SSTable %d: %w", slot.meta.Number, err)
+		}
+		size, rows, values, blocks, err := e.table(entry.reader, lower, upper)
+		view.cache.release(entry)
 		if err != nil {
 			return RangeEstimate{}, fmt.Errorf("estimate SSTable %d: %w", slot.meta.Number, err)
 		}
@@ -246,40 +252,21 @@ func estimateHandle(r *SSTableReader, it *BlockIterator) (BlockHandle, error) {
 	return BlockHandle{off, size}, nil
 }
 
-// blockAtOffset binary-searches index restart handles, then decodes at most one
-// restart interval. Data blocks are contiguous and handles ordered by offset.
+// blockAtOffset binary-searches the already-decoded point index handles.
+// Data blocks are contiguous and handles ordered by offset.
 func blockAtOffset(r *SSTableReader, offset uint64) (BlockHandle, error) {
-	var searchErr error
-	i := sort.Search(r.indexBlock.numRestarts, func(i int) bool {
-		it := BlockIterator{block: r.indexBlock, offset: r.indexBlock.restart(i)}
-		it.Next()
-		h, err := estimateHandle(r, &it)
-		if err != nil {
-			searchErr = err
-			return true
-		}
-		return h.Offset > offset
-	})
-	if searchErr != nil {
-		return BlockHandle{}, searchErr
+	if len(r.pointIndex) == 0 {
+		return BlockHandle{}, fmt.Errorf("offset outside data blocks")
 	}
+	i := sort.Search(len(r.pointIndex), func(i int) bool {
+		return r.pointIndex[i].handle.Offset > offset
+	})
 	if i == 0 {
 		return BlockHandle{}, fmt.Errorf("offset before first data block")
 	}
-	it := BlockIterator{block: r.indexBlock, offset: r.indexBlock.restart(i - 1)}
-	it.Next()
-	for it.Valid() {
-		h, err := estimateHandle(r, &it)
-		if err != nil {
-			return BlockHandle{}, err
-		}
-		if h.Offset <= offset && offset-h.Offset < h.Size {
-			return h, nil
-		}
-		if h.Offset > offset {
-			break
-		}
-		it.Next()
+	h := r.pointIndex[i-1].handle
+	if h.Offset <= offset && offset-h.Offset < h.Size {
+		return h, nil
 	}
 	return BlockHandle{}, fmt.Errorf("offset outside data blocks")
 }

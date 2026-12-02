@@ -10,7 +10,6 @@ import (
 
 type viewFile struct {
 	meta  *FileMetaData
-	entry *cacheEntry
 	level int
 }
 type readView struct {
@@ -25,9 +24,11 @@ type readView struct {
 	tableSeq        uint64
 	files           []viewFile
 	levels          [][]viewFile
+	rangeFiles      [][]viewFile
 	ordered         []bool
 	hasRanges       []bool
 	cache           *tableCache
+	lsm             *LSMTree
 }
 
 type readerViewRefs struct {
@@ -48,6 +49,13 @@ func (v *readView) releaseReader(shard uint64) {
 	}
 }
 
+func (v *readView) acquireFile(number uint64) (*cacheEntry, error) {
+	if v.lsm != nil {
+		return v.lsm.acquireViewFile(number)
+	}
+	return v.cache.acquire(number)
+}
+
 func (v *readView) closeIfUnused() {
 	if v.refs.Load() != 0 {
 		return
@@ -58,8 +66,8 @@ func (v *readView) closeIfUnused() {
 		}
 	}
 	if v.closed.CompareAndSwap(false, true) {
-		for _, slot := range v.files {
-			v.cache.release(slot.entry)
+		if v.lsm != nil {
+			v.lsm.unpinViewFiles(v.files)
 		}
 	}
 }
@@ -114,21 +122,36 @@ func (l *LSMTree) publishViewLocked() error {
 	if l.closed {
 		return nil
 	}
-	v := &readView{mem: l.mem, imm: l.imm, tableSeq: l.tableSeq, cache: l.tableCache, levels: make([][]viewFile, len(l.levels)), ordered: make([]bool, len(l.levels)), hasRanges: make([]bool, len(l.levels))}
+	v := &readView{
+		mem:        l.mem,
+		imm:        l.imm,
+		tableSeq:   l.tableSeq,
+		cache:      l.tableCache,
+		lsm:        l,
+		levels:     make([][]viewFile, len(l.levels)),
+		rangeFiles: make([][]viewFile, len(l.levels)),
+		ordered:    make([]bool, len(l.levels)),
+		hasRanges:  make([]bool, len(l.levels)),
+	}
 	v.refs.Store(1)
 	for level, files := range l.levels {
 		for _, f := range files {
-			entry, err := l.tableCache.acquire(f.Number)
-			if err != nil {
-				v.release()
-				return err
+			if !f.sequenceBoundsKnown {
+				reader, err := l.tableCache.get(f.Number)
+				if err != nil {
+					return err
+				}
+				f.populateFromReader(reader)
 			}
-			slot := viewFile{meta: f, entry: entry, level: level}
+			slot := viewFile{meta: f, level: level}
 			v.files = append(v.files, slot)
 			v.levels[level] = append(v.levels[level], slot)
 			v.levelBytes[level] += int64(f.FileSize)
-			v.pointIndexBytes += entry.reader.pointIndexBytes()
-			v.hasRanges[level] = v.hasRanges[level] || len(entry.reader.rangeDeletes) > 0
+			v.pointIndexBytes += f.pointIndexBytes
+			if len(f.rangeDeletes) > 0 {
+				v.hasRanges[level] = true
+				v.rangeFiles[level] = append(v.rangeFiles[level], slot)
+			}
 		}
 		ordered := v.levels[level]
 		sort.Slice(ordered, func(i, j int) bool {
@@ -143,7 +166,8 @@ func (l *LSMTree) publishViewLocked() error {
 	}
 	// Newer tables are more likely to contain the winning point version.
 	// Once it is found, tables whose maximum sequence is older can be skipped.
-	sort.SliceStable(v.levels[0], func(i, j int) bool { return v.levels[0][i].entry.reader.maxSeq > v.levels[0][j].entry.reader.maxSeq })
+	sort.SliceStable(v.levels[0], func(i, j int) bool { return v.levels[0][i].meta.maxSeq > v.levels[0][j].meta.maxSeq })
+	l.pinViewFiles(v.files)
 	old := l.replaceView(v)
 	if old != nil {
 		old.release()
@@ -230,8 +254,9 @@ func (l *LSMTree) iteratorRangeFromView(v *readView, snapshot uint64, key, lower
 	}
 	for level, files := range v.levels {
 		selected := files
+		var extraRanges []KeyValue
 		if lower != nil || upper != nil {
-			if v.ordered[level] && !v.hasRanges[level] {
+			if v.ordered[level] {
 				lo, hi := 0, len(files)
 				if lower != nil {
 					lo = sort.Search(len(files), func(i int) bool { return bytes.Compare(files[i].meta.Largest.UserKey, lower) >= 0 })
@@ -243,26 +268,44 @@ func (l *LSMTree) iteratorRangeFromView(v *readView, snapshot uint64, key, lower
 					hi = lo
 				}
 				selected = files[lo:hi]
+				// Files outside [lo, hi) may still carry range tombstones overlapping [lower, upper).
+				for _, rslot := range v.rangeFiles[level] {
+					if rslot.meta.rangeDeleteOverlaps(lower, upper) {
+						extraRanges = append(extraRanges, rslot.meta.rangeDeletes...)
+					}
+				}
 			} else {
 				selected = make([]viewFile, 0, len(files))
 				for _, slot := range files {
-					if len(slot.entry.reader.rangeDeletes) == 0 &&
-						((lower != nil && bytes.Compare(slot.meta.Largest.UserKey, lower) < 0) ||
-							(upper != nil && bytes.Compare(slot.meta.Smallest.UserKey, upper) >= 0)) {
-						continue
+					pointOverlaps := (lower == nil || bytes.Compare(slot.meta.Largest.UserKey, lower) >= 0) &&
+						(upper == nil || bytes.Compare(slot.meta.Smallest.UserKey, upper) < 0)
+					if pointOverlaps {
+						selected = append(selected, slot)
+					} else if slot.meta.rangeDeleteOverlaps(lower, upper) {
+						extraRanges = append(extraRanges, slot.meta.rangeDeletes...)
 					}
-					selected = append(selected, slot)
 				}
+			}
+		}
+		if len(extraRanges) > 0 {
+			var visible []KeyValue
+			for _, rd := range extraRanges {
+				if rd.Key.SeqNum <= snapshot {
+					visible = append(visible, rd)
+				}
+			}
+			if len(visible) > 0 {
+				iters = append(iters, &rangeOnlyIterator{ranges: visible})
 			}
 		}
 		if len(selected) == 0 {
 			continue
 		}
 		if v.ordered[level] {
-			var child Iterator = &levelIterator{files: selected, index: -1, reusable: reusable}
+			var child Iterator = &levelIterator{view: v, files: selected, index: -1, reusable: reusable}
 			allVisible := true
 			for _, slot := range selected {
-				if !slot.entry.reader.sequenceBoundsKnown || slot.entry.reader.maxSeq > snapshot {
+				if !slot.meta.sequenceBoundsKnown || slot.meta.maxSeq > snapshot {
 					allVisible = false
 					break
 				}
@@ -273,8 +316,8 @@ func (l *LSMTree) iteratorRangeFromView(v *readView, snapshot uint64, key, lower
 			iters = append(iters, child)
 		} else {
 			for _, slot := range selected {
-				var child Iterator = &viewTableIterator{Iterator: slot.entry.reader.newIterator(false, true, reusable), reader: slot.entry.reader}
-				if !slot.entry.reader.sequenceBoundsKnown || slot.entry.reader.maxSeq > snapshot {
+				var child Iterator = &viewTableIterator{view: v, meta: slot.meta, reusable: reusable}
+				if !slot.meta.sequenceBoundsKnown || slot.meta.maxSeq > snapshot {
 					child = newMaxSeqIter(child, snapshot)
 				}
 				iters = append(iters, child)
@@ -296,13 +339,117 @@ func (c *viewCloser) Close() {
 	}
 }
 
-type viewTableIterator struct {
-	Iterator
-	reader *SSTableReader
+type rangeOnlyIterator struct {
+	ranges []KeyValue
 }
 
-func (it *viewTableIterator) RangeTombstones() []KeyValue { return it.reader.rangeDeletes }
+func (r *rangeOnlyIterator) Valid() bool                 { return false }
+func (r *rangeOnlyIterator) Next()                       {}
+func (r *rangeOnlyIterator) Prev()                       {}
+func (r *rangeOnlyIterator) Seek([]byte)                 {}
+func (r *rangeOnlyIterator) Key() InternalKey            { return InternalKey{} }
+func (r *rangeOnlyIterator) Value() []byte               { return nil }
+func (r *rangeOnlyIterator) Close()                      {}
+func (r *rangeOnlyIterator) RangeTombstones() []KeyValue { return r.ranges }
 
-func (it *viewTableIterator) Err() error { return IteratorError(it.Iterator) }
+// viewTableIterator acquires its SSTable reader lazily from tableCache on first
+// positioning and releases it on Close, so idle tables do not pin open FDs.
+type viewTableIterator struct {
+	view     *readView
+	meta     *FileMetaData
+	reusable bool
+	entry    *cacheEntry
+	iter     *SSTableIterator
+	err      error
+	closed   bool
+}
 
-func (it *viewTableIterator) SeekToLast() { seekIteratorLast(it.Iterator) }
+func (it *viewTableIterator) ensureOpen() bool {
+	if it.iter != nil {
+		return true
+	}
+	if it.closed || it.err != nil {
+		return false
+	}
+	entry, err := it.view.acquireFile(it.meta.Number)
+	if err != nil {
+		it.err = err
+		return false
+	}
+	it.entry = entry
+	it.iter = entry.reader.newIterator(false, true, it.reusable)
+	return true
+}
+
+func (it *viewTableIterator) Valid() bool {
+	return it.err == nil && it.iter != nil && it.iter.Valid()
+}
+func (it *viewTableIterator) Next() {
+	if it.iter != nil {
+		it.iter.Next()
+	}
+}
+func (it *viewTableIterator) Prev() {
+	if it.iter != nil {
+		it.iter.Prev()
+	}
+}
+func (it *viewTableIterator) Seek(key []byte) {
+	if !it.ensureOpen() {
+		return
+	}
+	it.iter.Seek(key)
+}
+func (it *viewTableIterator) SeekToLast() {
+	if !it.ensureOpen() {
+		return
+	}
+	it.iter.SeekToLast()
+}
+func (it *viewTableIterator) Key() InternalKey {
+	if it.Valid() {
+		return it.iter.Key()
+	}
+	return InternalKey{}
+}
+func (it *viewTableIterator) Value() []byte {
+	if it.Valid() {
+		return it.iter.Value()
+	}
+	return nil
+}
+func (it *viewTableIterator) ValueInto(dst []byte) []byte {
+	if !it.Valid() {
+		return dst[:0]
+	}
+	return it.iter.ValueInto(dst)
+}
+func (it *viewTableIterator) SkipUserKey(key []byte) {
+	if it.iter != nil {
+		it.iter.SkipUserKey(key)
+	}
+}
+func (it *viewTableIterator) RangeTombstones() []KeyValue { return it.meta.rangeDeletes }
+func (it *viewTableIterator) Err() error {
+	if it.err != nil {
+		return it.err
+	}
+	if it.iter != nil {
+		return it.iter.Err()
+	}
+	return nil
+}
+func (it *viewTableIterator) Close() {
+	if it.closed {
+		return
+	}
+	it.closed = true
+	if it.iter != nil {
+		it.iter.Close()
+		it.iter = nil
+	}
+	if it.entry != nil {
+		it.view.cache.release(it.entry)
+		it.entry = nil
+	}
+}

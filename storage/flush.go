@@ -31,16 +31,22 @@ func (l *LSMTree) flushWithWriterLocked() error {
 	if l.wal != nil {
 		// writerMu pins the active WAL while background jobs remain free to
 		// publish errors and readers can acquire their views during fsync.
+		wal := l.wal
 		l.mu.Unlock()
 		err := l.syncWAL()
+		closeErr := wal.Close()
 		if err == nil {
-			err = l.wal.Close()
+			err = closeErr
 		}
 		l.mu.Lock()
+		l.wal = nil
 		if err != nil {
+			if l.bgErr == nil {
+				l.bgErr = err
+			}
+			l.cond.Broadcast()
 			return err
 		}
-		l.wal = nil
 		if l.bgErr != nil {
 			return l.bgErr
 		}
