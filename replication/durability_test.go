@@ -6,10 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slopdb/db"
 	"slopdb/storage"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -158,6 +164,23 @@ func TestAsyncReplicaReclonesBeforeVoting(t *testing.T) {
 				t.Fatal(e)
 			}
 			exec(t, source, "INSERT INTO items VALUES(2,'while offline')")
+			var refused atomic.Bool
+			if network == "tcp" {
+				destination, err := url.Parse("http://" + strings.TrimPrefix(source.ControlAddress(), "tcp://"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				forward := httputil.NewSingleHostReverseProxy(destination)
+				proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/v1/snapshot" && refused.CompareAndSwap(false, true) {
+						http.Error(w, "snapshot temporarily unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					forward.ServeHTTP(w, r)
+				}))
+				defer proxy.Close()
+				configs[0].Join = "tcp://" + strings.TrimPrefix(proxy.URL, "http://")
+			}
 			restarted := openTestNode(t, configs[0])
 			deadline := time.NewTimer(15 * time.Second)
 			defer deadline.Stop()
@@ -167,6 +190,9 @@ func TestAsyncReplicaReclonesBeforeVoting(t *testing.T) {
 					t.Fatalf("rejoin failed: source=%+v target=%+v", source.Status(), restarted.Status())
 				case <-time.After(10 * time.Millisecond):
 				}
+			}
+			if network == "tcp" && !refused.Load() {
+				t.Fatal("the snapshot retry was not exercised")
 			}
 			restarted.fsmMu.Lock()
 			reused := restarted.dataDirectory == old

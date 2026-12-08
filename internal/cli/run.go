@@ -933,6 +933,8 @@ func splitSQLWithOptions(input string, options sqldb.ParseOptions) []string {
 	var result []string
 	var current strings.Builder
 	depth := 0
+	first := true
+	sawCreate := false
 	trigger := false
 	block := false
 	cases := 0
@@ -942,6 +944,8 @@ func splitSQLWithOptions(input string, options sqldb.ParseOptions) []string {
 			result = append(result, text)
 		}
 		current.Reset()
+		first = true
+		sawCreate = false
 		trigger = false
 		block = false
 		cases = 0
@@ -963,6 +967,7 @@ func splitSQLWithOptions(input string, options sqldb.ParseOptions) []string {
 			continue
 		}
 		if ch == '\'' || ch == '"' || ch == '`' || ch == '[' {
+			first = false
 			end := ch
 			if ch == '[' {
 				end = ']'
@@ -1018,7 +1023,11 @@ func splitSQLWithOptions(input string, options sqldb.ParseOptions) []string {
 			}
 			word := input[start:i]
 			upper := strings.ToUpper(word)
-			if upper == "TRIGGER" && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(current.String())), "CREATE") {
+			if first {
+				sawCreate = upper == "CREATE"
+				first = false
+			}
+			if sawCreate && upper == "TRIGGER" {
 				trigger = true
 			}
 			if trigger && upper == "BEGIN" {
@@ -1039,11 +1048,16 @@ func splitSQLWithOptions(input string, options sqldb.ParseOptions) []string {
 		}
 		current.WriteByte(ch)
 		i++
+		if ch != ' ' && (ch < '\t' || ch > '\r') {
+			first = false
+		}
 		switch ch {
 		case '(':
 			depth++
 		case ')':
-			depth--
+			if depth > 0 {
+				depth--
+			}
 		case ';':
 			if depth == 0 && !block {
 				flush()

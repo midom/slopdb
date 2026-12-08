@@ -67,6 +67,7 @@ func (s *Schema) SetPostgresMode(enabled bool) {
 // ParseOptions derives connection syntax without mutating the physical database
 // option. Native callers retain the existing Open-time input preference.
 func (d Dialect) ParseOptions(base ParseOptions) ParseOptions {
+	base.dialect = d
 	switch d {
 	case DialectMySQL:
 		base.MySQLQuoting = true

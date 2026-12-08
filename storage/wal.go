@@ -157,9 +157,10 @@ func (w *WalWriter) Close() error {
 }
 
 type WalReader struct {
-	file   *os.File
-	reader *bufio.Reader
-	offset int
+	file          *os.File
+	reader        *bufio.Reader
+	offset        int
+	allowZeroTail bool
 }
 
 func NewWalReader(path string) (*WalReader, error) {
@@ -202,6 +203,9 @@ func (r *WalReader) ReadRecord() ([]byte, error) {
 			}
 			return nil, fmt.Errorf("WAL read error: %w", err)
 		}
+		if r.allowZeroTail && header == [kHeaderSize]byte{} {
+			return nil, r.readZeroTail()
+		}
 		n := int(binary.LittleEndian.Uint16(header[4:]))
 		typ := header[6]
 		fragment := make([]byte, n)
@@ -240,6 +244,26 @@ func (r *WalReader) ReadRecord() ([]byte, error) {
 			return append(result, fragment...), nil
 		default:
 			return nil, fmt.Errorf("unknown WAL record type: %d", typ)
+		}
+	}
+}
+
+// Recovery may ignore an unwritten suffix of the newest generation, provided
+// the entire suffix is zero. Later nonzero bytes could contain durable records.
+func (r *WalReader) readZeroTail() error {
+	var buf [4096]byte
+	for {
+		n, err := r.reader.Read(buf[:])
+		for _, b := range buf[:n] {
+			if b != 0 {
+				return fmt.Errorf("zero WAL header before nonzero data")
+			}
+		}
+		if err == io.EOF {
+			return fmt.Errorf("zero-filled WAL tail: %w", io.ErrUnexpectedEOF)
+		}
+		if err != nil {
+			return fmt.Errorf("WAL read error: %w", err)
 		}
 	}
 }

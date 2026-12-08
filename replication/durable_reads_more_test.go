@@ -65,21 +65,23 @@ func TestDurableReadStreamRetainsOldBarrier(t *testing.T) {
 func TestDurableReadCandidateRetentionAndNoFallback(t *testing.T) {
 	node := batchTestNode(t, DurabilityAsync)
 	for i := uint64(1); i <= 30; i++ {
-		if result := node.Apply(batchTestLog(t, i, command{Version: 1, Kind: "fence"})); result != nil {
+		if result := node.Apply(batchTestLog(t, i, command{Version: 1, Kind: "fence", Seal: i == 30})); result != nil {
 			t.Fatal(result)
 		}
 	}
 	node.durableReads.mu.Lock()
-	if len(node.durableReads.pending) > 8 || node.durableReads.latest != nil {
-		t.Fatal("candidate cache unbounded or uncertified candidate published")
-	}
+	valid := len(node.durableReads.pending) == 1 && node.durableReads.pending[30] != nil && node.durableReads.latest == nil
 	node.durableReads.mu.Unlock()
+	if !valid {
+		t.Fatal("expected only the unpublished seal fence to retain a candidate")
+	}
 	node.advanceDurable(&durableCertificate{Body: durableBody{Index: 30, Term: 1}})
 	node.durableReads.mu.Lock()
-	if node.durableReads.latest == nil || node.durableReads.latest.index != 30 || len(node.durableReads.pending) != 0 {
+	valid = node.durableReads.latest != nil && node.durableReads.latest.index == 30 && len(node.durableReads.pending) == 0
+	node.durableReads.mu.Unlock()
+	if !valid {
 		t.Fatal("certificate did not publish/retire candidates")
 	}
-	node.durableReads.mu.Unlock()
 	c := asyncConfig(t, "missing", "tcp")
 	c.Bootstrap = true
 	source := openTestNode(t, c)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -45,115 +46,152 @@ func (n *Node) takeStableSnapshot(ctx context.Context) error {
 	return n.wait(ctx, n.raftNode().Snapshot())
 }
 
-// A restarted async replica does not run Raft at all until a live leader has
-// verified a quorum, sealed a prefix and supplied a fresh snapshot. Thus it can
-// neither self-elect nor vote from a log that forgot acknowledged entries.
+func (n *Node) rejoinCandidates() []string {
+	var candidates []string
+	if n.config.Join != "" {
+		candidates = append(candidates, n.config.Join)
+	}
+	if c := n.currentCertificate(); c != nil {
+		for _, peer := range c.Body.Peers {
+			if peer.ID != n.config.ID && peer.Control != n.config.Join {
+				candidates = append(candidates, peer.Control)
+			}
+		}
+	}
+	return candidates
+}
+
+// A restarted async replica does not run Raft until a live leader supplies a
+// verified snapshot. A failed peer or incomplete transfer leaves it recovering.
 func (n *Node) rejoinLoop(config *raft.Config) {
 	defer n.workers.Done()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	for {
-		select {
-		case <-n.ctx.Done():
-			return
-		default:
-		}
-		candidates := []string{}
-		if n.config.Join != "" {
-			candidates = append(candidates, n.config.Join)
-		}
-		if c := n.currentCertificate(); c != nil {
-			for _, p := range c.Body.Peers {
-				if p.ID != n.config.ID {
-					candidates = append(candidates, p.Control)
-				}
-			}
-		}
-		for _, address := range candidates {
-			statusCtx, statusCancel := context.WithTimeout(n.ctx, n.config.OperationTimeout)
+	for n.ctx.Err() == nil {
+		for _, address := range n.rejoinCandidates() {
+			ctx, cancel := context.WithTimeout(n.ctx, n.config.OperationTimeout)
 			var status Status
-			err := n.getJSON(statusCtx, address, "/v1/status", &status)
-			statusCancel()
-			if err == nil && status.Ready && status.Cluster == n.cluster && status.Durability == DurabilityAsync {
-				// Bound header/status RPCs by OperationTimeout, but allow full
-				// snapshot streaming and LSM restore to run under n.ctx.
-				response, e := n.request(n.ctx, address, http.MethodGet, "/v1/snapshot", nil)
-				var meta *raft.SnapshotMeta
-				if e == nil {
-					meta, e = n.installCloneMeta(response.Body)
-					_ = response.Body.Close()
+			err := n.getJSON(ctx, address, "/v1/status", &status)
+			cancel()
+			if err != nil || !status.Ready || status.Cluster != n.cluster || status.Durability != DurabilityAsync {
+				continue
+			}
+
+			response, err := n.request(n.ctx, address, http.MethodGet, "/v1/snapshot", nil)
+			if err != nil {
+				continue
+			}
+			stream := &rejoinSnapshotStream{Reader: response.Body}
+			meta, err := n.installCloneMeta(stream)
+			_ = response.Body.Close()
+			if err != nil && (stream.interrupted || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+				continue
+			}
+			if err == nil {
+				err = n.adoptRejoinGeneration()
+			}
+			if err == nil {
+				// installCloneMeta already installed the matching native generation.
+				cloned := *config
+				cloned.NoSnapshotRestoreOnStart = true
+				err = n.startRaft(&cloned)
+			}
+			if err != nil {
+				if n.ctx.Err() == nil && !errors.Is(err, ErrClosed) {
+					n.fail(fmt.Errorf("rejoining replica: %w", err))
 				}
-				if e == nil {
-					directory, e := generation(n.config.Directory)
-					if e == nil {
-						tree, openErr := storage.NewLSMTree(directory, n.storageOptions())
-						e = openErr
-						if e == nil {
-							tree.SetReplicationHooks(n.hooks())
-							n.draining.Store(true)
-							old, oldTree := n.dataDirectory, n.database.ReplicationStorage()
-							e = n.database.WithReplicaStopped(func() error {
-								n.fsmMu.Lock()
-								defer n.fsmMu.Unlock()
-								return n.database.ReplaceReplicaStorageLocked(tree, directory, func() error { return nil })
-							})
-							n.draining.Store(false)
-							if n.database.ReplicationStorage() == tree {
-								n.dataDirectory = directory
-								if e == nil {
-									cp, ce := readCheckpoint(tree, n.cluster)
-									e = ce
-									if e == nil {
-										n.publishPosition(cp.Index, cp.Term)
-										n.appliedTerm.Store(cp.Term)
-										n.applied.Store(cp.Index)
-										n.clearDurableViews()
-										n.captureDurableView(cp.Index, cp.Term, true)
-									}
-								}
-								n.retireTree(oldTree, old)
-							} else {
-								_ = tree.Close()
-							}
-						}
-					}
-					if e == nil {
-						// Avoid double snapshot decode on restart: installCloneMeta already
-						// adopted the matching SQL generation into n.database.
-						clonedCfg := *config
-						clonedCfg.NoSnapshotRestoreOnStart = true
-						e = n.startRaft(&clonedCfg)
-					}
-					if e == nil && n.config.Join != "" && meta != nil {
-						inConfig := false
-						for _, srv := range meta.Configuration.Servers {
-							if string(srv.ID) == n.config.ID {
-								inConfig = true
-								break
-							}
-						}
-						if !inConfig {
-							joinCtx, joinCancel := context.WithTimeout(n.ctx, n.config.OperationTimeout)
-							peer := Peer{ID: n.config.ID, Address: n.Address(), Control: n.ControlAddress(), Cluster: n.cluster, AutoPromote: n.config.AutoPromote, NonVoting: n.config.NonVoting, LogsOnly: n.config.LogsOnly}
-							e = n.postJSON(joinCtx, n.config.Join, "/v1/join", peer, nil)
-							joinCancel()
-						}
-					}
-					if e == nil {
-						return
-					}
-					if errors.Is(e, ErrClosed) || n.closing.Load() {
-						return
-					}
-					n.fail(fmt.Errorf("rejoining replica: %w", e))
+				return
+			}
+
+			for _, server := range meta.Configuration.Servers {
+				if string(server.ID) == n.config.ID {
 					return
 				}
 			}
+			if n.config.Join != "" {
+				n.retryRejoinRegistration(address, ticker.C)
+			}
+			return
 		}
 		select {
 		case <-n.ctx.Done():
 			return
 		case <-ticker.C:
+		}
+	}
+}
+
+// Track transport errors separately from storage and snapshot validation errors.
+type rejoinSnapshotStream struct {
+	io.Reader
+	interrupted bool
+}
+
+func (s *rejoinSnapshotStream) Read(p []byte) (int, error) {
+	n, err := s.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		s.interrupted = true
+	}
+	return n, err
+}
+
+func (n *Node) adoptRejoinGeneration() error {
+	directory, err := generation(n.config.Directory)
+	if err != nil {
+		return err
+	}
+	tree, err := storage.NewLSMTree(directory, n.storageOptions())
+	if err != nil {
+		return err
+	}
+	cp, err := readCheckpoint(tree, n.cluster)
+	if err != nil {
+		return errors.Join(err, tree.Close())
+	}
+
+	tree.SetReplicationHooks(n.hooks())
+	old, oldTree := n.dataDirectory, n.database.ReplicationStorage()
+	n.draining.Store(true)
+	defer n.draining.Store(false)
+	err = n.database.WithReplicaStopped(func() error {
+		n.fsmMu.Lock()
+		defer n.fsmMu.Unlock()
+		if err := n.database.ReplaceReplicaStorageLocked(tree, directory, func() error { return nil }); err != nil {
+			return err
+		}
+		n.publishPosition(cp.Index, cp.Term)
+		n.appliedTerm.Store(cp.Term)
+		n.applied.Store(cp.Index)
+		n.clearDurableViews()
+		n.captureDurableView(cp.Index, cp.Term, true)
+		return nil
+	})
+	if n.database.ReplicationStorage() != tree {
+		return errors.Join(err, tree.Close())
+	}
+	n.dataDirectory = directory
+	n.retireTree(oldTree, old)
+	return err
+}
+
+// Once Raft starts, retry membership separately so a transient join failure
+// cannot replace the live runtime. A different leader may accept a later try.
+func (n *Node) retryRejoinRegistration(source string, retry <-chan time.Time) {
+	peer := Peer{ID: n.config.ID, Address: n.Address(), Control: n.ControlAddress(), Cluster: n.cluster, AutoPromote: n.config.AutoPromote, NonVoting: n.config.NonVoting, LogsOnly: n.config.LogsOnly}
+	for n.ctx.Err() == nil {
+		candidates := append([]string{source}, n.rejoinCandidates()...)
+		for _, address := range candidates {
+			ctx, cancel := context.WithTimeout(n.ctx, n.config.OperationTimeout)
+			err := n.postJSON(ctx, address, "/v1/join", peer, nil)
+			cancel()
+			if err == nil {
+				return
+			}
+		}
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-retry:
 		}
 	}
 }

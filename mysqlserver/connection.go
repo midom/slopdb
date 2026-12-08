@@ -59,7 +59,6 @@ type client struct {
 
 func (c *client) run() {
 	c.variables = defaultSessionVariables()
-	defer c.server.namedLocks.releaseOwner(c.id)
 	defer func() {
 		if c.session != nil {
 			_ = c.session.Close()
@@ -68,6 +67,7 @@ func (c *client) run() {
 	if err := c.handshake(); err != nil {
 		return
 	}
+	defer c.server.namedLocks.releaseOwner(c.id)
 	c.installNetworkTimeouts()
 	c.infileDecision = make(chan infileRequest, 1)
 	c.infilePackets = make(chan infilePacket)

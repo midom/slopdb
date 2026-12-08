@@ -605,6 +605,9 @@ func (c *client) simple(ctx context.Context, query string) error {
 	}()
 	committedImplicit := false
 	for idx, part := range parts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		isLast := idx == len(parts)-1
 		c.currentSQL = part
 		c.reportPositions = len(parts) == 1 && part == query && !strings.Contains(part, "$")
@@ -648,7 +651,7 @@ func (c *client) simple(ctx context.Context, query string) error {
 			p.helper = true
 			p.kind = h.kind
 		} else {
-			statements, err := sql.Parse(native)
+			statements, err := sql.ParseWithOptions(native, postgresParseOptions)
 			if err != nil {
 				c.session.TrackActivity(sql.WithActivityQuery(ctx, part), part)()
 				return err
@@ -681,12 +684,20 @@ func (c *client) simple(ctx context.Context, query string) error {
 			}
 		}
 		if len(fields) > 0 {
+			cancelRows := !committedImplicit
+			switch parsed.(type) {
+			case *sql.InsertStmt, *sql.UpdateStmt, *sql.DeleteStmt:
+				// Send the RETURNING rows once the write has committed.
+				cancelRows = cancelRows && c.session.InTransaction()
+			}
 			if err := c.send(fieldDescription(fields, nil)); err != nil {
 				return err
 			}
 			for _, row := range result.Rows {
-				if err := ctx.Err(); err != nil {
-					return err
+				if cancelRows {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 				}
 				if err := c.row(row, result.Columns, fields, nil); err != nil {
 					return err

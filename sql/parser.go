@@ -3,6 +3,7 @@ package sql
 import (
 	"encoding/hex"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +40,7 @@ func Parse(sql string) ([]Statement, error) {
 // ParseOptions controls input syntax without changing stored catalog SQL.
 type ParseOptions struct {
 	MySQLQuoting bool
+	dialect      Dialect
 }
 
 func ParseWithOptions(sql string, options ParseOptions) ([]Statement, error) {
@@ -167,11 +169,20 @@ func (p *Parser) expectKeyword(kw string) error {
 }
 
 func (p *Parser) parseLimit(limit, offset *int64, limitParam, offsetParam *int) error {
-	if p.cur.Value != "LIMIT" {
+	dialect := p.tok.options.dialect
+	hasLimit := p.cur.Type == TokKeyword && p.cur.Value == "LIMIT"
+	hasOffset := p.cur.Type == TokKeyword && p.cur.Value == "OFFSET"
+	if !hasLimit && !(dialect == DialectPostgreSQL && hasOffset) {
 		return nil
 	}
-	p.advance()
-	number := func(param *int) (int64, error) {
+	number := func(param *int, isOffset bool) (int64, error) {
+		if dialect == DialectPostgreSQL && (p.showWord("NULL") || !isOffset && p.showWord("ALL")) {
+			p.advance()
+			if isOffset {
+				return 0, nil
+			}
+			return -1, nil
+		}
 		if p.cur.Type == TokParameter {
 			if !p.parameters {
 				return 0, fmt.Errorf("parameters require Prepare")
@@ -183,32 +194,61 @@ func (p *Parser) parseLimit(limit, offset *int64, limitParam, offsetParam *int) 
 		}
 		sign := ""
 		if p.cur.Type == TokMinus || p.cur.Type == TokPlus {
+			if dialect == DialectMySQL {
+				return 0, fmt.Errorf("LIMIT/OFFSET requires an unsigned integer literal")
+			}
 			sign = p.cur.Value
 			p.advance()
 		}
 		if p.cur.Type != TokInt {
 			return 0, fmt.Errorf("expected integer LIMIT/OFFSET")
 		}
-		n, err := strconv.ParseInt(sign+p.cur.Value, 10, 64)
+		text := p.cur.Value
+		if dialect == DialectMySQL {
+			n, err := strconv.ParseUint(text, 10, 64)
+			if err != nil {
+				return 0, err
+			}
+			p.advance()
+			return int64(min(n, uint64(math.MaxInt64))), nil
+		}
+		if strings.HasPrefix(text, "-") {
+			// Native hexadecimal literals may already have a sign.
+			if sign == "-" {
+				text = text[1:]
+			}
+			sign = ""
+		}
+		n, err := strconv.ParseInt(sign+text, 10, 64)
 		if err != nil {
 			return 0, err
+		}
+		if n < 0 && dialect != DialectNative {
+			return 0, negativePaginationError(isOffset)
 		}
 		p.advance()
 		return n, nil
 	}
-	n, err := number(limitParam)
-	if err != nil {
-		return err
+	var err error
+	if hasLimit {
+		p.advance()
+		*limit, err = number(limitParam, false)
+		if err != nil {
+			return err
+		}
 	}
-	*limit = n
-	if p.cur.Type == TokComma {
+	if hasLimit && p.cur.Type == TokComma && dialect != DialectPostgreSQL {
 		p.advance()
 		*offset = *limit
 		*offsetParam, *limitParam = *limitParam, 0
-		*limit, err = number(limitParam)
-	} else if p.cur.Value == "OFFSET" {
+		*limit, err = number(limitParam, false)
+	} else if p.cur.Type == TokKeyword && p.cur.Value == "OFFSET" {
 		p.advance()
-		*offset, err = number(offsetParam)
+		*offset, err = number(offsetParam, true)
+		if err == nil && !hasLimit && p.cur.Type == TokKeyword && p.cur.Value == "LIMIT" {
+			p.advance()
+			*limit, err = number(limitParam, false)
+		}
 	}
 	if *offset < 0 {
 		*offset = 0
@@ -679,9 +719,16 @@ func (p *Parser) parseColumnDef(col *ColumnDef, alteration ...bool) error {
 		}
 
 		if p.cur.Type == TokLParen {
+			if p.tok.options.dialect == DialectPostgreSQL {
+				return fmt.Errorf("unexpected column type modifier")
+			}
 			p.advance()
-			p.parseExpression()
-			p.expect(TokRParen)
+			if _, err := p.parseExpression(); err != nil {
+				return err
+			}
+			if err := p.expect(TokRParen); err != nil {
+				return err
+			}
 			continue
 		}
 
@@ -725,8 +772,11 @@ func (p *Parser) parseTableConstraint(stmt *CreateTableStmt) error {
 		}
 		var cols []string
 		for {
-			cols = append(cols, strings.ToLower(p.cur.Value))
-			p.expect(TokIdent)
+			name := strings.ToLower(p.cur.Value)
+			if err := p.expect(TokIdent); err != nil {
+				return err
+			}
+			cols = append(cols, name)
 			if p.cur.Type == TokComma {
 				p.advance()
 			} else {
@@ -1495,13 +1545,22 @@ func (p *Parser) parseSelectColumn() (SelectColumn, error) {
 	}
 
 	sc := SelectColumn{Expr: expr}
-	if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "AS" {
+	explicit := p.showWord("AS")
+	if explicit {
 		p.advance()
+	}
+	if p.cur.Type == TokIdent || explicit && p.cur.Type == TokKeyword ||
+		p.cur.Type == TokString && (p.tok.options.MySQLQuoting || explicit && p.tok.options.dialect == DialectNative) {
 		sc.Alias = p.cur.Value
+		if p.cur.Type == TokKeyword {
+			sc.Alias = p.tok.input[p.cur.Start:p.tok.Pos()]
+		}
+		if p.tok.options.dialect == DialectPostgreSQL && p.tok.input[p.cur.Start] != '"' {
+			sc.Alias = strings.ToLower(sc.Alias)
+		}
 		p.advance()
-	} else if p.cur.Type == TokIdent || p.tok.options.MySQLQuoting && p.cur.Type == TokString {
-		sc.Alias = p.cur.Value
-		p.advance()
+	} else if explicit {
+		return sc, fmt.Errorf("expected column alias, got %s", tokenDescription(p.cur))
 	}
 	return sc, nil
 }
@@ -1659,8 +1718,8 @@ func (p *Parser) parseDrop() (Statement, error) {
 			}
 			ifExists = true
 		}
-		tableName := p.cur.Value
-		if err := p.expect(TokIdent); err != nil {
+		tableName, err := p.qualifiedName()
+		if err != nil {
 			return nil, err
 		}
 		return &DropTableStmt{Table: strings.ToLower(tableName), Temporary: temporary, IfExists: ifExists}, nil
@@ -1765,93 +1824,127 @@ func (p *Parser) parseNot() (Expression, error) {
 			return nil, err
 		}
 		defer p.leaveDepth()
-		peek := p.tok.Peek()
-		if peek.Type == TokKeyword && strings.ToUpper(peek.Value) == "EXISTS" {
-			p.advance()
-			p.advance()
-			sub, err := p.parseSubqueryParens()
-			if err != nil {
-				return nil, err
-			}
-			return &ExistsExpr{Stmt: sub, Not: true}, nil
-		}
 		p.advance()
 		right, err := p.parseNot()
 		if err != nil {
 			return nil, err
 		}
-		return &UnaryExpr{Op: "NOT", Right: right}, nil
-	}
-	if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "EXISTS" {
-		p.advance()
-		sub, err := p.parseSubqueryParens()
-		if err != nil {
-			return nil, err
+		if exists, ok := right.(*ExistsExpr); ok {
+			exists.Not = !exists.Not
+			return exists, nil
 		}
-		return &ExistsExpr{Stmt: sub, Not: false}, nil
+		return &UnaryExpr{Op: "NOT", Right: right}, nil
 	}
 	return p.parseComparison()
 }
 
 func (p *Parser) parseComparison() (Expression, error) {
+	return p.parseComparisonAt(1)
+}
+
+func (p *Parser) comparisonOperator() (string, int) {
+	dialect := p.tok.options.dialect
+	switch p.cur.Type {
+	case TokEq:
+		return "=", 3
+	case TokNe:
+		return "<>", 3
+	case TokLt, TokLe, TokGt, TokGe:
+		if dialect == DialectNative {
+			return p.cur.Value, 4
+		}
+		return p.cur.Value, 3
+	case TokTilde, TokRegex:
+		if dialect != DialectPostgreSQL {
+			return p.cur.Value, 1
+		}
+	}
+	if dialect != DialectPostgreSQL && p.showWord("OPERATOR") {
+		return "OPERATOR", 1
+	}
+	token := p.cur
+	if p.showWord("NOT") {
+		token = p.tok.Peek()
+	}
+	if token.Type != TokKeyword {
+		return "", 0
+	}
+	switch token.Value {
+	case "IS":
+		if p.cur.Value == "IS" {
+			if dialect == DialectPostgreSQL {
+				return "IS", 1
+			}
+			return "IS", 3
+		}
+	case "BETWEEN":
+		if dialect == DialectPostgreSQL {
+			return "BETWEEN", 4
+		}
+		return token.Value, 2
+	case "IN", "LIKE", "ILIKE", "GLOB", "REGEXP":
+		switch dialect {
+		case DialectPostgreSQL:
+			return token.Value, 4
+		case DialectMySQL:
+			return token.Value, 3
+		}
+		return token.Value, 1
+	}
+	return "", 0
+}
+
+func (p *Parser) parseComparisonAt(minimum int) (Expression, error) {
 	left, err := p.parseBitwise()
 	if err != nil {
 		return nil, err
 	}
+	previous := 0
+	for {
+		op, priority := p.comparisonOperator()
+		if priority < minimum {
+			return left, nil
+		}
+		if p.tok.options.dialect == DialectPostgreSQL && previous == priority {
+			return nil, fmt.Errorf("comparison operators of the same precedence require parentheses")
+		}
+		left, err = p.parsePredicate(left, op, func() (Expression, error) {
+			return p.parseComparisonAt(priority + 1)
+		})
+		if err != nil {
+			return left, err
+		}
+		previous = priority
+	}
+}
 
-	if p.showWord("OPERATOR") {
-		op, e := p.parsePostgresQualifiedOperator()
-		if e != nil {
-			return nil, e
-		}
-		right, e := p.parseBitwise()
-		if e != nil {
-			return nil, e
-		}
-		if strings.Contains(op, "~") {
-			return postgresRegexExpression(left, right, op), nil
-		}
-		if op == "!=" {
-			op = "<>"
-		}
-		return &BinaryExpr{Left: left, Op: op, Right: right}, nil
-	}
-	if p.cur.Type == TokTilde || p.cur.Type == TokRegex {
-		op := p.cur.Value
-		p.advance()
-		if op == "~" && p.cur.Type == TokStar {
-			op += "*"
-			p.advance()
-		}
-		right, e := p.parseBitwise()
-		if e != nil {
-			return nil, e
-		}
-		return postgresRegexExpression(left, right, op), nil
-	}
-	ops := map[TokenType]string{TokEq: "=", TokLt: "<", TokGt: ">", TokLe: "<=", TokGe: ">=", TokNe: "<>"}
-	if op, ok := ops[p.cur.Type]; ok {
-		p.advance()
-		if p.cur.Type == TokLParen && p.tok.Peek().Type == TokKeyword &&
-			(strings.ToUpper(p.tok.Peek().Value) == "SELECT" || strings.ToUpper(p.tok.Peek().Value) == "WITH") {
-			sub, err := p.parseSubqueryParens()
-			if err != nil {
-				return nil, err
-			}
-			return &BinaryExpr{Left: left, Op: op, Right: &SubqueryExpr{Stmt: sub}}, nil
-		}
-		right, err := p.parseBitwise()
+func (p *Parser) parsePredicate(left Expression, op string, operand func() (Expression, error)) (Expression, error) {
+	if op == "OPERATOR" {
+		operator, err := p.parsePostgresQualifiedOperator()
 		if err != nil {
 			return nil, err
 		}
-		return &BinaryExpr{Left: left, Op: op, Right: right}, nil
+		right, err := operand()
+		if err != nil {
+			return nil, err
+		}
+		if strings.Contains(operator, "~") {
+			return postgresRegexExpression(left, right, operator), nil
+		}
+		if operator == "!=" {
+			operator = "<>"
+		}
+		return &BinaryExpr{Left: left, Op: operator, Right: right}, nil
 	}
-
-	if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "IS" {
+	not := p.showWord("NOT")
+	if not {
 		p.advance()
-		not := false
-		if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "NOT" {
-			not = true
+	}
+	p.advance()
+	switch op {
+	case "IS":
+		not = p.showWord("NOT")
+		if not {
 			p.advance()
 		}
 		if p.showWord("DISTINCT") {
@@ -1861,244 +1954,143 @@ func (p *Parser) parseComparison() (Expression, error) {
 			}
 			not = !not
 		}
-		right, err := p.parseBitwise()
-		if err != nil {
-			return nil, err
-		}
-		op := "IS"
 		if not {
 			op = "IS NOT"
 		}
-		return &BinaryExpr{Left: left, Op: op, Right: right}, nil
-
-	}
-
-	if p.cur.Type == TokKeyword && (strings.ToUpper(p.cur.Value) == "LIKE" || strings.ToUpper(p.cur.Value) == "ILIKE") {
-		ilike := p.showWord("ILIKE")
-		p.advance()
-		right, err := p.parseBitwise()
-		if err != nil {
-			return nil, err
-		}
-		op := "LIKE"
-		if ilike {
-			op = "ILIKE"
-		}
-		be := &BinaryExpr{Left: left, Op: op, Right: right}
-		if p.tok.options.MySQLQuoting {
-			be.Escape = '\\'
-		}
-		if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "ESCAPE" {
-			p.advance()
-			if p.cur.Type != TokString || len(p.cur.Value) != 1 {
-				return nil, fmt.Errorf("ESCAPE requires a one-byte string")
-			}
-			be.Escape = p.cur.Value[0]
-			p.advance()
-		}
-		return be, nil
-	}
-
-	if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "GLOB" {
-		p.advance()
-		right, err := p.parseBitwise()
-		if err != nil {
-			return nil, err
-		}
-		be := &BinaryExpr{Left: left, Op: "GLOB", Right: right}
-		if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "ESCAPE" {
-			p.advance()
-			if p.cur.Type != TokString || len(p.cur.Value) != 1 {
-				return nil, fmt.Errorf("ESCAPE requires a one-byte string")
-			}
-			be.Escape = p.cur.Value[0]
-			p.advance()
-		}
-		return be, nil
-	}
-
-	if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "REGEXP" {
-		p.advance()
-		right, err := p.parseBitwise()
-		if err != nil {
-			return nil, err
-		}
-		return &BinaryExpr{Left: left, Op: "REGEXP", Right: right}, nil
-	}
-
-	if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "NOT" {
-		peek := p.tok.Peek()
-		if peek.Type == TokKeyword && (strings.ToUpper(peek.Value) == "LIKE" || strings.ToUpper(peek.Value) == "ILIKE") {
-			p.advance()
-			p.advance()
-			right, err := p.parseBitwise()
-			if err != nil {
-				return nil, err
-			}
-			op := "NOT LIKE"
-			if strings.EqualFold(peek.Value, "ILIKE") {
-				op = "NOT ILIKE"
-			}
-			be := &BinaryExpr{Left: left, Op: op, Right: right}
-			if p.tok.options.MySQLQuoting {
-				be.Escape = '\\'
-			}
-			if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "ESCAPE" {
-				p.advance()
-				if p.cur.Type != TokString || len(p.cur.Value) != 1 {
-					return nil, fmt.Errorf("ESCAPE requires a one-byte string")
-				}
-				be.Escape = p.cur.Value[0]
-				p.advance()
-			}
-			return be, nil
-		}
-		if peek.Type == TokKeyword && strings.ToUpper(peek.Value) == "GLOB" {
-			p.advance()
-			p.advance()
-			right, err := p.parseBitwise()
-			if err != nil {
-				return nil, err
-			}
-			be := &BinaryExpr{Left: left, Op: "NOT GLOB", Right: right}
-			if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "ESCAPE" {
-				p.advance()
-				if p.cur.Type != TokString || len(p.cur.Value) != 1 {
-					return nil, fmt.Errorf("ESCAPE requires a one-byte string")
-				}
-				be.Escape = p.cur.Value[0]
-				p.advance()
-			}
-			return be, nil
-		}
-		if peek.Type == TokKeyword && strings.ToUpper(peek.Value) == "REGEXP" {
-			p.advance()
-			p.advance()
-			right, err := p.parseBitwise()
-			if err != nil {
-				return nil, err
-			}
-			return &BinaryExpr{Left: left, Op: "NOT REGEXP", Right: right}, nil
-		}
-		if peek.Type == TokKeyword && strings.ToUpper(peek.Value) == "IN" {
-			p.advance()
-			p.advance()
-			if err := p.expect(TokLParen); err != nil {
-				return nil, err
-			}
-			if p.cur.Type == TokKeyword && (strings.ToUpper(p.cur.Value) == "SELECT" || strings.ToUpper(p.cur.Value) == "WITH") {
-				sub, err := p.parseSelect()
-				if err != nil {
-					return nil, err
-				}
-				if err := p.expect(TokRParen); err != nil {
-					return nil, err
-				}
-				selected := selectQuery(sub)
-				return &BinaryExpr{Left: left, Op: "NOT IN", Right: &SubqueryExpr{Stmt: selected}}, nil
-			}
-			var list []Expression
-			for p.cur.Type != TokRParen && p.cur.Type != TokEOF {
-				expr, err := p.parseExpression()
-				if err != nil {
-					return nil, err
-				}
-				list = append(list, expr)
-				if p.cur.Type == TokComma {
-					p.advance()
-				}
-			}
-			if err := p.expect(TokRParen); err != nil {
-				return nil, err
-			}
-			return &InListExpr{Expr: left, List: list, Not: true}, nil
-		}
-		if peek.Type == TokKeyword && strings.ToUpper(peek.Value) == "BETWEEN" {
-			p.advance()
-			p.advance()
-			low, err := p.parseBitwise()
-			if err != nil {
-				return nil, err
-			}
-			if err := p.expectKeyword("AND"); err != nil {
-				return nil, err
-			}
-			high, err := p.parseBitwise()
-			if err != nil {
-				return nil, err
-			}
-			return &BetweenExpr{Expr: left, Low: low, High: high, Not: true}, nil
-		}
-	}
-
-	if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "IN" {
-		p.advance()
-		if err := p.expect(TokLParen); err != nil {
-			return nil, err
-		}
-		if p.cur.Type == TokKeyword && (strings.ToUpper(p.cur.Value) == "SELECT" || strings.ToUpper(p.cur.Value) == "WITH") {
-			sub, err := p.parseSelect()
-			if err != nil {
-				return nil, err
-			}
-			if err := p.expect(TokRParen); err != nil {
-				return nil, err
-			}
-			selected := selectQuery(sub)
-			return &BinaryExpr{Left: left, Op: "IN", Right: &SubqueryExpr{Stmt: selected}}, nil
-		}
-		var list []Expression
-		for p.cur.Type != TokRParen && p.cur.Type != TokEOF {
-			expr, err := p.parseExpression()
-			if err != nil {
-				return nil, err
-			}
-			list = append(list, expr)
-			if p.cur.Type == TokComma {
-				p.advance()
-			}
-		}
-		if err := p.expect(TokRParen); err != nil {
-			return nil, err
-		}
-		return &InListExpr{Expr: left, List: list, Not: false}, nil
-	}
-
-	if p.cur.Type == TokKeyword && strings.ToUpper(p.cur.Value) == "BETWEEN" {
-		p.advance()
-		low, err := p.parseBitwise()
+		not = false
+	case "IN":
+		return p.parseInPredicate(left, not)
+	case "BETWEEN":
+		low, err := operand()
 		if err != nil {
 			return nil, err
 		}
 		if err := p.expectKeyword("AND"); err != nil {
 			return nil, err
 		}
-		high, err := p.parseBitwise()
+		high, err := operand()
 		if err != nil {
 			return nil, err
 		}
-		return &BetweenExpr{Expr: left, Low: low, High: high, Not: false}, nil
+		return &BetweenExpr{Expr: left, Low: low, High: high, Not: not}, nil
+	case "~":
+		if p.cur.Type == TokStar {
+			op += "*"
+			p.advance()
+		}
 	}
 
-	return left, nil
+	right, err := operand()
+	if err != nil {
+		return nil, err
+	}
+	if strings.Contains(op, "~") {
+		return postgresRegexExpression(left, right, op), nil
+	}
+	expr := &BinaryExpr{Left: left, Op: op, Right: right}
+	if not {
+		expr.Op = "NOT " + op
+	}
+	if op == "LIKE" || op == "ILIKE" || op == "GLOB" {
+		if op != "GLOB" && p.tok.options.MySQLQuoting {
+			expr.Escape = '\\'
+		}
+		if p.showWord("ESCAPE") {
+			p.advance()
+			if p.cur.Type != TokString || len(p.cur.Value) != 1 {
+				return nil, fmt.Errorf("ESCAPE requires a one-byte string")
+			}
+			expr.Escape = p.cur.Value[0]
+			p.advance()
+		}
+	}
+	return expr, nil
+}
+
+func (p *Parser) parseInPredicate(left Expression, not bool) (Expression, error) {
+	if err := p.expect(TokLParen); err != nil {
+		return nil, err
+	}
+	if p.showWord("SELECT") || p.showWord("WITH") {
+		sub, err := p.parseSelect()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+		op := "IN"
+		if not {
+			op = "NOT IN"
+		}
+		return &BinaryExpr{Left: left, Op: op, Right: &SubqueryExpr{Stmt: selectQuery(sub)}}, nil
+	}
+	var list []Expression
+	if p.cur.Type != TokRParen || p.tok.options.dialect != DialectNative {
+		for {
+			expr, err := p.parseExpression()
+			if err != nil {
+				return nil, err
+			}
+			list = append(list, expr)
+			if p.cur.Type != TokComma {
+				break
+			}
+			p.advance()
+		}
+	}
+	if err := p.expect(TokRParen); err != nil {
+		return nil, err
+	}
+	return &InListExpr{Expr: left, List: list, Not: not}, nil
+}
+
+func (p *Parser) bitwisePriority() int {
+	if p.tok.options.dialect == DialectPostgreSQL && p.showWord("OPERATOR") {
+		return 1
+	}
+	switch p.cur.Type {
+	case TokTilde, TokRegex:
+		if p.tok.options.dialect == DialectPostgreSQL {
+			return 1
+		}
+	case TokBitOr:
+		return 1
+	case TokAmp:
+		if p.tok.options.dialect == DialectMySQL {
+			return 2
+		}
+		return 1
+	case TokLShift, TokRShift:
+		if p.tok.options.dialect == DialectMySQL {
+			return 3
+		}
+		return 1
+	}
+	return 0
 }
 
 func (p *Parser) parseBitwise() (Expression, error) {
+	return p.parseBitwiseAt(1)
+}
+
+func (p *Parser) parseBitwiseAt(minimum int) (Expression, error) {
 	left, err := p.parseAdditive()
 	if err != nil {
 		return nil, err
 	}
-
-	for p.cur.Type == TokBitOr || p.cur.Type == TokAmp || p.cur.Type == TokLShift || p.cur.Type == TokRShift {
+	for priority := p.bitwisePriority(); priority >= minimum; priority = p.bitwisePriority() {
 		op := p.cur.Value
-		p.advance()
-		right, err := p.parseAdditive()
+		if p.showWord("OPERATOR") {
+			op = "OPERATOR"
+		}
+		left, err = p.parsePredicate(left, op, func() (Expression, error) {
+			return p.parseBitwiseAt(priority + 1)
+		})
 		if err != nil {
 			return nil, err
 		}
-		left = &BinaryExpr{Left: left, Op: op, Right: right}
 	}
-
 	return left, nil
 }
 
@@ -2148,10 +2140,6 @@ func (p *Parser) parseMultiplicative() (Expression, error) {
 	for p.cur.Type == TokStar || p.cur.Type == TokSlash || p.cur.Type == TokPercent {
 		op := p.cur.Value
 		p.advance()
-		if op == "-" && p.cur.Type == TokInt && p.cur.Value == "9223372036854775808" {
-			p.advance()
-			return &LiteralExpr{Value: NewIntValue(-9223372036854775808)}, nil
-		}
 		right, err := p.parseUnary()
 		if err != nil {
 			return nil, err
@@ -2243,6 +2231,14 @@ func (p *Parser) parseUnary() (Expression, error) {
 }
 
 func (p *Parser) parsePrimary() (Expression, error) {
+	if p.cur.Type == TokKeyword && p.cur.Value == "EXISTS" {
+		p.advance()
+		sub, err := p.parseSubqueryParens()
+		if err != nil {
+			return nil, err
+		}
+		return &ExistsExpr{Stmt: sub}, nil
+	}
 	if p.cur.Type == TokInvalid && p.cur.Value == "@" {
 		return p.parseSessionVariable()
 	}

@@ -10,7 +10,6 @@ import (
 	"net"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"slopdb/db"
@@ -49,7 +48,6 @@ type Server struct {
 	database              *db.Database
 	config                Config
 	bootstrapPasswordHash string
-	handshakeID           atomic.Uint32
 	mu                    sync.Mutex
 	closed                bool
 	listeners             map[net.Listener]struct{}

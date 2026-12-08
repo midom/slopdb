@@ -189,19 +189,15 @@ func (s *Session) tryPointUpdate(ctx context.Context, statements []sql.Statement
 		return nil, false, nil
 	}
 	changes, err := plan.Run(ctx)
-	if err == nil {
-		err = ctx.Err()
-	}
 	if err != nil {
 		return nil, true, err
 	}
+	// A successful autocommit may already be durable when the caller cancels.
 	if dst == nil {
 		dst = new(ExecResult)
 	}
 	*dst = ExecResult{Changes: changes}
 	s.schema.RecordMySQLFunctionResult(stmt, changes, 0)
-	if err == nil {
-		d.recordCommitPosition(s.schema, dst)
-	}
+	d.recordCommitPosition(s.schema, dst)
 	return dst, true, nil
 }

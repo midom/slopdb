@@ -223,6 +223,59 @@ func TestWALReplayRejectsTruncationInEarlierWAL(t *testing.T) {
 	}
 }
 
+func TestWALRecoveryIgnoresOnlyNewestZeroSuffix(t *testing.T) {
+	for _, mode := range []string{"latest", "earlier", "before-record"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "WAL-1.log")
+			writer, err := NewWalWriter(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.AddRecord(EncodeWALRecord(kTypeValue, []byte("a"), []byte("kept"), 1)); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			tail := make([]byte, kBlockSize)
+			if mode == "before-record" {
+				tail[len(tail)-1] = 1
+			}
+			file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = file.Write(tail)
+			if err = errors.Join(err, file.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "earlier" {
+				if err := os.WriteFile(filepath.Join(dir, "WAL-2.log"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tree, err := NewLSMTree(dir, DefaultOptions())
+			if tree != nil {
+				defer tree.Close()
+			}
+			if mode != "latest" {
+				if err == nil {
+					t.Fatal("expected corruption to remain fatal")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			value, ok, err := tree.Get([]byte("a"))
+			if err != nil || !ok || string(value) != "kept" {
+				t.Fatalf("valid WAL prefix was lost: %q %t %v", value, ok, err)
+			}
+		})
+	}
+}
+
 func TestCompactionDropsBottomTombstonesAndRangeTombstones(t *testing.T) {
 	dir := t.TempDir()
 	opt := DefaultOptions()

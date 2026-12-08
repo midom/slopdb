@@ -132,6 +132,8 @@ type Schema struct {
 	readBarrier           string // private session setting; not catalog state
 	lockHandler           func(LockRequest) error
 	lockGroupHandler      func([]LockRequest) error
+	lockCheckpoint        func() int
+	lockRestore           func(int)
 
 	indexCleanupPending bool // session hint; survives rollback and cleanup failures
 
@@ -216,6 +218,7 @@ type savepoint struct {
 	constraintModes map[string]bool
 	name            string
 	pos             int
+	lockMark        int
 	state           *schemaState
 	temporary       *temporaryCatalog
 	outer           bool
@@ -2214,7 +2217,11 @@ func (s *Schema) Savepoint(name string) error {
 			return err
 		}
 	}
-	s.savepoints = append(s.savepoints, savepoint{name: strings.ToLower(name), pos: len(s.txWrites), state: s.captureState(), temporary: s.transactionalTemporarySnapshot(), outer: outer, constraintModes: maps.Clone(s.foreignConstraintModes)})
+	sp := savepoint{name: strings.ToLower(name), pos: len(s.txWrites), state: s.captureState(), temporary: s.transactionalTemporarySnapshot(), outer: outer, constraintModes: maps.Clone(s.foreignConstraintModes)}
+	if s.lockCheckpoint != nil {
+		sp.lockMark = s.lockCheckpoint()
+	}
+	s.savepoints = append(s.savepoints, sp)
 	return nil
 }
 func (s *Schema) savepointIndex(name string) int {
@@ -2251,6 +2258,9 @@ func (s *Schema) RollbackTo(name string) error {
 	// Keep a fresh copy so repeated rollbacks do not mutate the saved state.
 	s.savepoints[idx].state = s.captureState()
 	s.savepoints[idx].temporary = s.transactionalTemporarySnapshot()
+	if s.lockRestore != nil {
+		s.lockRestore(sp.lockMark)
+	}
 	return nil
 }
 

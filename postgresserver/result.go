@@ -52,6 +52,10 @@ func (c *client) writeError(err error) error {
 		code = "08P01"
 	case errors.As(err, &p):
 		code = p.code
+	case errors.Is(err, sql.ErrNegativeLimit):
+		code = "2201W"
+	case errors.Is(err, sql.ErrNegativeOffset):
+		code = "2201X"
 	case errors.As(err, &parse):
 		code = "42601"
 	case errors.Is(err, db.ErrDeadlock):

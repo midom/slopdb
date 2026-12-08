@@ -33,9 +33,6 @@ func (c *client) streamQuery(query string) (bool, error) {
 		}
 	}
 	c.beginDiagnostics(query)
-	if e = c.authorize(stmt); e != nil {
-		return true, e
-	}
 	if !c.autocommit && !c.session.InTransaction() && !sql.IsLocalInspectionStatement(stmt, sql.DialectMySQL) {
 		if _, e = c.session.ExecContext(sql.WithActivityQuery(c.mysqlContext(), query), "BEGIN"); e != nil {
 			return true, e

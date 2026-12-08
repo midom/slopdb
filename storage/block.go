@@ -137,17 +137,18 @@ func (r *BlockReader) reset(data []byte) {
 		r.err = fmt.Errorf("block too short")
 		return
 	}
-	numRestarts := int(binary.LittleEndian.Uint32(data[len(data)-4:]))
-	if numRestarts > (len(data)-4)/4 {
+	count := binary.LittleEndian.Uint32(data[len(data)-4:])
+	if uint64(count) > uint64((len(data)-4)/4) {
 		r.err = fmt.Errorf("invalid restart array")
 		return
 	}
+	numRestarts := int(count)
 	restartOffset := len(data) - 4 - numRestarts*4
 	restarts := data[restartOffset : len(data)-4]
 	var previous uint32
 	for i := 0; i < numRestarts; i++ {
 		offset := binary.LittleEndian.Uint32(restarts[i*4:])
-		if int(offset) >= restartOffset || (i > 0 && offset <= previous) {
+		if uint64(offset) >= uint64(restartOffset) || (i > 0 && offset <= previous) {
 			r.err = fmt.Errorf("invalid restart array")
 			return
 		}

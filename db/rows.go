@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"slices"
 	"sync"
-	"time"
 
 	"slopdb/sql"
 )
@@ -259,29 +258,6 @@ func (s *Session) queryRowsParsed(ctx context.Context, query string, prepared *S
 		return nil, err
 	}
 	s.schema.SetContext(s.db.inspectionContext(readStatementContext(ctx, s.schema, statements[0]), statements[0], s.schema.Dialect()))
-	deadline := time.Now().Add(lockTimeout)
-	for {
-		err = s.db.statementCatalogLock(s.schema, statements[0])
-		if err == nil {
-			break
-		}
-		var waiting *lockWait
-		if !errors.As(err, &waiting) {
-			release()
-			return nil, err
-		}
-		if lockTimeout == 0 {
-			release()
-			return nil, s.db.lockDiagnosticError(s.schema, waiting.request, fmt.Errorf("%w: %w", ErrLockTimeout, context.DeadlineExceeded))
-		}
-		if err = s.db.waitForLock(ctx, s.schema, waiting.request, deadline); err != nil {
-			if errors.Is(err, ErrDeadlock) {
-				_ = s.schema.Rollback()
-			}
-			release()
-			return nil, err
-		}
-	}
 	s.schema.StatementReadView(statements[0])
 	if err = s.schema.StartStatement(); err != nil {
 		release()

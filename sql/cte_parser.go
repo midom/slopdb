@@ -98,7 +98,9 @@ func (p *Parser) parseWith() (Statement, error) {
 		}
 		p.advance()
 	}
-	if p.cur.Value == "WITH" {
+	switch p.cur.Value {
+	case "SELECT", "INSERT", "REPLACE", "UPDATE", "DELETE":
+	default:
 		return nil, fmt.Errorf("expected SELECT, INSERT, UPDATE or DELETE after CTE definitions")
 	}
 	body, err := p.parseStatement()

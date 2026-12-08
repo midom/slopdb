@@ -202,7 +202,25 @@ func (s *Server) authenticate(user, host string, salt, response []byte) (string,
 func (c *client) isBootstrap() bool {
 	return c.account == accountKey(c.server.config.Username, "%") || c.account == "" && c.loginName() == c.server.config.Username
 }
-func (c *client) hasPrivilege(database, privilege string, grant bool) bool { return true }
+func (c *client) hasPrivilege(database, privilege string, grant bool) bool {
+	if c.isBootstrap() {
+		return true
+	}
+	a := &c.server.accounts
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.state.Accounts[c.account].hasPrivilege(database, privilege, grant)
+}
+
+func (account mysqlAccount) hasPrivilege(database, privilege string, grant bool) bool {
+	for _, scope := range []string{"*", strings.ToLower(database)} {
+		privileges := account.Grants[scope]
+		if privileges[privilege] && (!grant || privileges["GRANT OPTION"]) {
+			return true
+		}
+	}
+	return false
+}
 func (c *client) availableSchemas() []string {
 	names, err := c.server.database.SchemaNames(c.ctx)
 	if err != nil {
@@ -239,6 +257,9 @@ func (c *client) accountTables() map[string]*sql.ResultSet {
 		accounts = append(accounts, v)
 	}
 	for _, account := range accounts {
+		if !c.isBootstrap() && !a.state.Accounts[c.account].hasPrivilege("*", "CREATE USER", false) && accountKey(account.User, account.Host) != c.account {
+			continue
+		}
 		grantee := "'" + strings.ReplaceAll(account.User, "'", "''") + "'@'" + strings.ReplaceAll(account.Host, "'", "''") + "'"
 		for database, privs := range account.Grants {
 			for p, yes := range privs {

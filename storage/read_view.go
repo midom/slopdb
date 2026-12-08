@@ -118,9 +118,12 @@ func (l *LSMTree) acquireView() (*readView, uint64) {
 	l.viewMu.RUnlock()
 	return v, seq
 }
-func (l *LSMTree) publishViewLocked() error {
+
+// Open and write validate table metadata before installing a file in levels.
+// Publishing the resulting view needs no I/O after the manifest is committed.
+func (l *LSMTree) publishViewLocked() {
 	if l.closed {
-		return nil
+		return
 	}
 	v := &readView{
 		mem:        l.mem,
@@ -136,13 +139,6 @@ func (l *LSMTree) publishViewLocked() error {
 	v.refs.Store(1)
 	for level, files := range l.levels {
 		for _, f := range files {
-			if !f.sequenceBoundsKnown {
-				reader, err := l.tableCache.get(f.Number)
-				if err != nil {
-					return err
-				}
-				f.populateFromReader(reader)
-			}
 			slot := viewFile{meta: f, level: level}
 			v.files = append(v.files, slot)
 			v.levels[level] = append(v.levels[level], slot)
@@ -172,7 +168,6 @@ func (l *LSMTree) publishViewLocked() error {
 	if old != nil {
 		old.release()
 	}
-	return nil
 }
 func (l *LSMTree) iteratorView(snapshot uint64, latest bool) Iterator {
 	return l.iteratorViewAt(snapshot, latest, nil)

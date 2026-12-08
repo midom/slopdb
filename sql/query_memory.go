@@ -354,7 +354,8 @@ func newDiskHash(s *Schema) (*diskHash, error) {
 	options.BlockCacheSize = int(size)
 	options.MaxOpenFiles = 32
 	options.DisableWAL = true
-	options.SyncOnClose = false
+	// Profiled spills count the final SSTable flush as part of the work.
+	options.SyncOnClose = s.profile != nil
 	options.CompressionType = storage.NoCompression
 	options.MaxBackgroundJobs = 1
 	index, err := storage.NewLSMTree(dir, options)
@@ -370,8 +371,8 @@ func (h *diskHash) close() {
 	}
 	h.closed = true
 	if h.index != nil {
-		// Temporary data need not survive Close; Close releases background tasks
-		// and file readers before removal. Failed shutdown durability is immaterial.
+		// Close releases background tasks and file readers before removal.
+		// The profile counts only flushes that actually completed.
 		_ = h.index.Close()
 		if h.s.profile != nil {
 			stats := h.index.Stats()

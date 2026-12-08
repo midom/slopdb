@@ -51,12 +51,16 @@ func (s *Server) binlogSnapshot(ctx context.Context) (*binlogSnapshot, error) {
 			s.binlogMu.Unlock()
 			return nil, err
 		}
+		sid, err := hex.DecodeString(metadata.SourceID)
+		if err != nil || len(sid) != 16 {
+			s.binlogMu.Unlock()
+			return nil, fmt.Errorf("invalid changefeed source ID")
+		}
 		reader, err := s.database.NewChangeReader(ctx, metadata.StartSequence)
 		if err != nil {
 			s.binlogMu.Unlock()
 			return nil, err
 		}
-		sid, _ := hex.DecodeString(metadata.SourceID)
 		serverID := crc32.ChecksumIEEE(sid)
 		if serverID == 0 {
 			serverID = 1

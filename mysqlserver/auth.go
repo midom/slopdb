@@ -60,9 +60,15 @@ func (c *client) handshake() error {
 	if c.server.config.TLSConfig != nil {
 		serverCapabilities |= clientSSL
 	}
+	// The wire ID also identifies the authenticated session to SQL and activity.
+	backendID, err := c.server.database.ReserveBackendID()
+	if err != nil {
+		return c.fail(1040, "08004", err.Error())
+	}
+	c.id = backendID
 	p := append([]byte{10}, serverVersion...)
 	p = append(p, 0)
-	p = append32(p, c.server.handshakeID.Add(1))
+	p = append32(p, c.id)
 	p = append(p, salt[:8]...)
 	p = append(p, 0)
 	p = append16(p, uint16(serverCapabilities&0xffff))
@@ -177,12 +183,6 @@ func (c *client) handshake() error {
 	if !authenticated {
 		return c.fail(1045, "28000", "access denied")
 	}
-	backendID, err := c.server.database.ReserveBackendID()
-	if err != nil {
-		return c.fail(1040, "08004", err.Error())
-	}
-	c.id = backendID
-
 	c.selected = database
 	c.username = username
 	c.account = account

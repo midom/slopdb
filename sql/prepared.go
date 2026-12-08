@@ -2,6 +2,7 @@ package sql
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 // compiled execution structure, invalidated against the current catalog and
 // statistics; runtime bounds and costs use current arguments and snapshots.
 type PreparedQuery struct {
+	dialect    Dialect
 	template   Statement
 	namespaces namespaceRequirements
 	count      int
@@ -65,7 +67,7 @@ func PrepareWithOptions(query string, options ParseOptions) (*PreparedQuery, err
 	if markers != p.parameterCount {
 		return nil, fmt.Errorf("parameters are allowed only in value expressions and LIMIT/OFFSET")
 	}
-	q := &PreparedQuery{template: statements[0], count: p.parameterCount, pooled: reusableStatement(statements[0])}
+	q := &PreparedQuery{template: statements[0], count: p.parameterCount, pooled: reusableStatement(statements[0]), dialect: options.dialect}
 	if q.count > 0 && !q.pooled {
 		return nil, fmt.Errorf("parameters are not supported in schema definitions")
 	}
@@ -157,9 +159,24 @@ func (q *PreparedQuery) Bind(args []Value) (*BoundQuery, error) {
 func (b *BoundQuery) bind(args []Value) (*BoundQuery, error) {
 	for _, limit := range b.limits {
 		v := args[limit.index]
+		if v.Null && b.query.dialect == DialectPostgreSQL {
+			*limit.value = -1
+			if limit.offset {
+				*limit.value = 0
+			}
+			continue
+		}
+		if !v.Null && v.Type == ColUnsigned && b.query.dialect == DialectMySQL {
+			*limit.value = int64(min(v.Uint, uint64(math.MaxInt64)))
+			continue
+		}
 		if v.Null || v.Type != ColInteger {
 			b.Release()
 			return nil, fmt.Errorf("LIMIT/OFFSET argument %d must be an integer", limit.index+1)
+		}
+		if v.Int < 0 && b.query.dialect != DialectNative {
+			b.Release()
+			return nil, negativePaginationError(limit.offset)
 		}
 		*limit.value = v.Int
 		if limit.offset && *limit.value < 0 {

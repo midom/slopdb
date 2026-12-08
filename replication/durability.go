@@ -57,7 +57,6 @@ type durabilityState struct {
 	certificate          *durableCertificate
 	publishedCertificate *durableCertificate
 	committed            uint64
-	changed              chan struct{}
 	pendingSince         time.Time
 	sealingIndex         uint64
 	postSealSince        time.Time
@@ -171,10 +170,6 @@ func (n *Node) advanceDurable(certificate *durableCertificate) {
 		n.durability.sealingIndex = 0
 		n.durability.postSealSince = time.Time{}
 	}
-	if n.durability.changed != nil {
-		close(n.durability.changed)
-	}
-	n.durability.changed = make(chan struct{})
 }
 func (n *Node) installCertificate(c *durableCertificate) error {
 	if err := validateCertificate(c, n.config.Token, n.cluster); err != nil {
@@ -203,11 +198,6 @@ func (n *Node) installCertificate(c *durableCertificate) error {
 	n.durability.publication.Lock()
 	defer n.durability.publication.Unlock()
 	n.durability.certificate = c
-
-	if n.durability.changed != nil {
-		close(n.durability.changed)
-	}
-	n.durability.changed = make(chan struct{})
 	return nil
 }
 func (n *Node) loadCertificate() error {
@@ -233,12 +223,23 @@ func (n *Node) noteUnstable(index uint64) {
 	}
 	n.durability.publication.Lock()
 	defer n.durability.publication.Unlock()
+	// Lag admission applies to the current leader's write pipeline. A follower
+	// applying a backlog has no local writes waiting to be sealed.
+	if runtime := n.raftNode(); runtime != nil && runtime.State() != raft.Leader {
+		return
+	}
 	if (n.durability.certificate == nil || index > n.durability.certificate.Body.Index) && n.durability.pendingSince.IsZero() {
 		n.durability.pendingSince = time.Now()
 	}
 	if n.durability.sealingIndex != 0 && index > n.durability.sealingIndex && n.durability.postSealSince.IsZero() {
 		n.durability.postSealSince = time.Now()
 	}
+}
+
+func (n *Node) resetDurabilityLag() {
+	n.durability.publication.Lock()
+	n.durability.pendingSince = time.Time{}
+	n.durability.publication.Unlock()
 }
 func (n *Node) checkDurabilityLag() error {
 	if !n.async() || n.config.MaxDurabilityLag == 0 {

@@ -235,6 +235,46 @@ func TestCancellationAndReusableConnection(t *testing.T) {
 		t.Fatalf("connection unusable after cancel: %d %v", value, err)
 	}
 }
+
+func TestReturningRowsSurviveCancellationAfterCommit(t *testing.T) {
+	s := startTestServer(t, "tcp", Config{})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, s.dsn("slopdb", "", "slopdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	if _, err := conn.Exec(ctx, "CREATE TABLE t(id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1,10)", pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Fatal(err)
+	}
+	pid, secret := conn.PgConn().PID(), conn.PgConn().SecretKey()
+	tree := s.database.ReplicationStorage()
+	defer tree.SetReplicationHooks(nil)
+	tree.SetReplicationHooks(&storage.ReplicationHooks{Write: func(batch []storage.Mutation, queued func()) error {
+		if queued != nil {
+			queued()
+		}
+		if err := tree.ApplyReplicated(batch); err != nil {
+			return err
+		}
+		s.server.cancelRequest(pid, secret)
+		return nil
+	}})
+	var value int
+	if err := conn.QueryRow(ctx, "UPDATE t SET v=v+1 RETURNING v", pgx.QueryExecModeSimpleProtocol).Scan(&value); err != nil || value != 11 {
+		t.Fatalf("committed UPDATE RETURNING got %d, %v", value, err)
+	}
+	results, err := conn.PgConn().Exec(ctx, "UPDATE t SET v=v+1 RETURNING v; BEGIN").ReadAll()
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "57014" {
+		t.Fatalf("expected the next statement to be cancelled, got %v", err)
+	}
+	if len(results) != 1 || results[0].Err != nil || results[0].CommandTag.String() != "UPDATE 1" ||
+		len(results[0].Rows) != 1 || len(results[0].Rows[0]) != 1 || string(results[0].Rows[0][0]) != "12" {
+		t.Fatalf("expected the committed UPDATE result before cancellation, got %+v", results)
+	}
+}
 func waitForLock(t *testing.T, s *testServer) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)

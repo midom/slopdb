@@ -1,6 +1,9 @@
 package sql
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 type TokenType int
 
@@ -101,7 +104,11 @@ func NewTokenizer(input string) *Tokenizer {
 }
 
 func NewTokenizerWithOptions(input string, options ParseOptions) *Tokenizer {
-	return &Tokenizer{input: input, options: options}
+	t := &Tokenizer{input: input, options: options}
+	if strings.HasPrefix(input, "\ufeff") {
+		t.pos = len("\ufeff")
+	}
+	return t
 }
 
 func (t *Tokenizer) Next() (tok Token) {
@@ -113,7 +120,7 @@ func (t *Tokenizer) Next() (tok Token) {
 	}
 
 	ch := t.input[t.pos]
-	if (ch == 'E' || ch == 'e') && t.pos+1 < len(t.input) && t.input[t.pos+1] == '\'' {
+	if t.options.dialect != DialectMySQL && (ch == 'E' || ch == 'e') && t.pos+1 < len(t.input) && t.input[t.pos+1] == '\'' {
 		return t.scanPostgresEscapeString()
 	}
 	if ch == '$' {
@@ -126,14 +133,22 @@ func (t *Tokenizer) Next() (tok Token) {
 		t.pos += 2
 		return t.scanBlobLiteral()
 	}
+	if t.options.dialect == DialectMySQL && (ch == 'B' || ch == 'b') && t.pos+1 < len(t.input) && t.input[t.pos+1] == '\'' {
+		return t.scanMySQLBitString()
+	}
 
-	if ch == '\'' || ch == '"' || ch == '`' || ch == '[' {
+	if ch == '\'' || ch == '"' || ch == '`' || ch == '[' && t.options.dialect == DialectNative {
 		return t.scanString(ch)
 	}
 	if (ch >= '0' && ch <= '9') || (ch == '.' && t.pos+1 < len(t.input) && t.input[t.pos+1] >= '0' && t.input[t.pos+1] <= '9') {
+		if ch == '0' && t.pos+1 < len(t.input) {
+			if tok, ok := t.scanPrefixedInteger(); ok {
+				return tok
+			}
+		}
 		return t.scanNumber()
 	}
-	if isIdentStart(ch) {
+	if isIdentStart(ch) || ch >= utf8.RuneSelf && t.identifierWidth(t.pos, false) != 0 {
 		return t.scanIdent()
 	}
 
@@ -164,6 +179,9 @@ func (t *Tokenizer) Next() (tok Token) {
 		return Token{Type: TokSemicolon, Value: ";"}
 	case '=':
 		t.pos++
+		if t.options.dialect == DialectNative && t.pos < len(t.input) && t.input[t.pos] == '=' {
+			t.pos++
+		}
 		return Token{Type: TokEq, Value: "="}
 	case '<':
 		t.pos++
@@ -270,12 +288,16 @@ func (t *Tokenizer) Next() (tok Token) {
 func (t *Tokenizer) skipWhitespace() {
 	for t.pos < len(t.input) {
 		ch := t.input[t.pos]
-		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+		if ch == ' ' || ch >= '\t' && ch <= '\r' {
 			t.pos++
 			continue
 		}
-		if ch == '-' && t.pos+1 < len(t.input) && t.input[t.pos+1] == '-' {
-			t.pos += 2
+		mysql := t.options.dialect == DialectMySQL
+		dashComment := ch == '-' && t.pos+1 < len(t.input) && t.input[t.pos+1] == '-' &&
+			(!mysql || t.pos+2 == len(t.input) || t.input[t.pos+2] <= ' ' || t.input[t.pos+2] == 0x7f)
+		// Keep the JSON path operators available in MySQL sessions alongside # comments.
+		hashComment := mysql && ch == '#' && (t.pos+1 == len(t.input) || t.input[t.pos+1] != '>')
+		if dashComment || hashComment {
 			for t.pos < len(t.input) && t.input[t.pos] != '\n' {
 				t.pos++
 			}
@@ -387,14 +409,29 @@ func isIdentStart(ch byte) bool {
 	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
 }
 
-func isIdentPart(ch byte) bool {
-	return isIdentStart(ch) || (ch >= '0' && ch <= '9')
+func (t *Tokenizer) identifierWidth(pos int, continuation bool) int {
+	ch := t.input[pos]
+	if isIdentStart(ch) || continuation && (ch == '$' || ch >= '0' && ch <= '9') {
+		return 1
+	}
+	if ch < utf8.RuneSelf {
+		return 0
+	}
+	r, width := utf8.DecodeRuneInString(t.input[pos:])
+	if r == utf8.RuneError && width == 1 || t.options.dialect == DialectMySQL && r > 0xffff {
+		return 0
+	}
+	return width
 }
 
 func (t *Tokenizer) scanIdent() Token {
 	start := t.pos
-	for t.pos < len(t.input) && isIdentPart(t.input[t.pos]) {
-		t.pos++
+	for t.pos < len(t.input) {
+		width := t.identifierWidth(t.pos, true)
+		if width == 0 {
+			break
+		}
+		t.pos += width
 	}
 	val := t.input[start:t.pos]
 	if isKeyword(val) {

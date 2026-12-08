@@ -238,9 +238,17 @@ func Open(ctx context.Context, config Config) (node *Node, err error) {
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
 	n := &Node{config: config, ctx: lifetime, cancel: cancel, rootLock: lock, promoting: make(map[string]bool), snapshotRefs: make(map[*storage.LSMTree]int), retired: make(map[*storage.LSMTree]string)}
+	var raftListener, controlListener net.Listener
 	defer func() {
 		if err != nil {
 			_ = n.Close()
+			// Early setup can fail before the server or transport owns a listener.
+			if raftListener != nil {
+				_ = raftListener.Close()
+			}
+			if controlListener != nil {
+				_ = controlListener.Close()
+			}
 		}
 	}()
 	var meta nodeMetadata
@@ -319,16 +327,9 @@ func Open(ctx context.Context, config Config) (node *Node, err error) {
 	n.address = address
 	controlListener, control, e := listenEndpoint(config.ControlListen, config.ControlAdvertise)
 	if e != nil {
-		raftListener.Close()
 		return nil, e
 	}
 	n.control = control
-	defer func() {
-		if err != nil {
-			raftListener.Close()
-			controlListener.Close()
-		}
-	}()
 	if !fresh && (meta.Address != address.String() || meta.Control != control.String()) {
 		return nil, fmt.Errorf("restart must retain the persisted Raft and control endpoints")
 	}
@@ -722,7 +723,7 @@ func (n *Node) Apply(log *raft.Log) interface{} {
 		n.fail(err)
 		return err
 	}
-	return n.applyCheckpointWithBarrier(log.Index, log.Term, batch, c.Kind == "fence")
+	return n.applyCheckpointWithBarrier(log.Index, log.Term, batch, c.Kind == "fence" && c.Seal)
 }
 func (n *Node) applyCheckpoint(index, term uint64, batch []storage.Mutation) error {
 	return n.applyCheckpointWithBarrier(index, term, batch, false)
@@ -753,6 +754,9 @@ func (n *Node) applyCheckpointWithBarrier(index, term uint64, batch []storage.Mu
 	n.noteUnstable(index)
 	return nil
 }
+
+// StoreConfiguration handles standalone configuration application. Raft sends
+// configuration entries to ApplyBatch when it uses the batching FSM.
 func (n *Node) StoreConfiguration(index uint64, _ raft.Configuration) {
 	n.fsmMu.Lock()
 	defer n.fsmMu.Unlock()
@@ -785,6 +789,7 @@ func (n *Node) monitor() {
 			n.writeTerm.Store(0)
 			n.readyTerm.Store(0)
 			if wasLeader {
+				n.resetDurabilityLag()
 				_ = n.database.WithReplicaStopped(func() error { return nil })
 			}
 			wasLeader = false
@@ -802,6 +807,7 @@ func (n *Node) monitor() {
 		}
 		n.readyTerm.Store(0)
 		n.writeTerm.Store(0)
+		n.resetDurabilityLag()
 		n.draining.Store(true)
 		drainErr := n.database.WithReplicaStopped(func() error { return nil })
 		n.draining.Store(false)

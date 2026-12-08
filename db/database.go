@@ -253,6 +253,9 @@ func (db *Database) execAdmittedStatementsInto(ctx context.Context, stmts []sql.
 		if stmt == nil {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		statementCtx := ctx
 		if guard := db.replication.Load(); guard != nil && guard.ReadSnapshot != nil {
 			statementCtx = readStatementContext(ctx, schema, stmt)
@@ -353,6 +356,9 @@ func (db *Database) execAdmittedStatementsInto(ctx context.Context, stmts []sql.
 			if err == nil {
 				stmt, err = schema.ResolveNamespaces(sourceStatement)
 			}
+			if err == nil {
+				err = ctx.Err()
+			}
 			if err == nil && onlineIndexStatement(schema, stmt) {
 				result, err = db.execOnlineIndex(ctx, schema, stmt, lockTimeout, &lockDeadline)
 			} else if err == nil {
@@ -431,9 +437,9 @@ func (db *Database) execAdmittedStatementsInto(ctx context.Context, stmts []sql.
 			}
 			break
 		}
-		if err := ctx.Err(); err != nil && !db.publicationCommitWon(schema, ctx) {
-			return nil, err
-		}
+		// The executor has completed this statement. A cancellation racing
+		// with its return cannot undo a published write. Check again before
+		// starting the next statement in the batch.
 		if result != nil {
 			result.Profile = schema.QueryProfile()
 		}

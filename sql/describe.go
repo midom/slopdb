@@ -630,7 +630,7 @@ func (s *Schema) describeExpression(expr Expression, env map[string]ColumnDef, s
 		case "AND", "OR":
 			s.constrainDescription(e.Left, s.booleanColumn(), env)
 			s.constrainDescription(e.Right, s.booleanColumn(), env)
-		case "LIKE", "NOT LIKE", "GLOB", "NOT GLOB", "REGEXP", "NOT REGEXP":
+		case "LIKE", "NOT LIKE", "ILIKE", "NOT ILIKE", "GLOB", "NOT GLOB", "REGEXP", "NOT REGEXP":
 			s.constrainDescription(e.Left, ColumnDef{ColType: ColText}, env)
 			s.constrainDescription(e.Right, ColumnDef{ColType: ColText}, env)
 		}
@@ -661,7 +661,7 @@ func (s *Schema) describeExpression(expr Expression, env map[string]ColumnDef, s
 			}
 		}
 		switch strings.ToUpper(e.Op) {
-		case "=", "!=", "<>", "<", ">", "<=", ">=", "AND", "OR", "IS", "IS NOT", "LIKE", "NOT LIKE", "REGEXP", "GLOB":
+		case "=", "!=", "<>", "<", ">", "<=", ">=", "AND", "OR", "IS", "IS NOT", "LIKE", "NOT LIKE", "ILIKE", "NOT ILIKE", "REGEXP", "GLOB":
 			if s.expressionPostgres() {
 				return ColumnDef{ColType: ColInteger, Declared: "BOOLEAN", Postgres: true}, nil
 			}

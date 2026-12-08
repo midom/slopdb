@@ -108,15 +108,29 @@ func (l *LSMTree) pinViewFiles(files []viewFile) {
 }
 
 func (l *LSMTree) acquireViewFile(number uint64) (*cacheEntry, error) {
+	if entry := l.acquirePinnedFile(number); entry != nil {
+		return entry, nil
+	}
+	entry, err := l.tableCache.acquire(number)
+	if errors.Is(err, os.ErrNotExist) {
+		// Compaction may have pinned and unlinked this file after the first
+		// check. The active read view keeps that descriptor alive.
+		if pinned := l.acquirePinnedFile(number); pinned != nil {
+			return pinned, nil
+		}
+	}
+	return entry, err
+}
+
+func (l *LSMTree) acquirePinnedFile(number uint64) *cacheEntry {
 	l.filePinMu.Lock()
+	defer l.filePinMu.Unlock()
 	if p := l.filePins[number]; p != nil && p.entry != nil {
 		entry := p.entry
 		entry.refs.Add(1)
-		l.filePinMu.Unlock()
-		return entry, nil
+		return entry
 	}
-	l.filePinMu.Unlock()
-	return l.tableCache.acquire(number)
+	return nil
 }
 
 func (l *LSMTree) unpinViewFiles(files []viewFile) {
@@ -201,9 +215,10 @@ func (l *LSMTree) retireFiles(files []*FileMetaData) {
 			_ = os.Remove(filepath.Join(l.dir, fmt.Sprintf("%d.sst", num)))
 			continue
 		}
+		unused := p == nil || p.refs <= 0
 		l.filePinMu.Unlock()
 		l.tableCache.release(entry)
-		if p == nil || p.refs <= 0 {
+		if unused {
 			l.tableCache.evict(num)
 			_ = os.Remove(filepath.Join(l.dir, fmt.Sprintf("%d.sst", num)))
 		}
@@ -471,11 +486,8 @@ func NewLSMTree(dir string, opt *Options) (*LSMTree, error) {
 	}
 
 	lsm.mu.Lock()
-	err = lsm.publishViewLocked()
+	lsm.publishViewLocked()
 	lsm.mu.Unlock()
-	if err != nil {
-		return fail(err)
-	}
 	if err := lsm.initChangeLog(); err != nil {
 		return fail(err)
 	}
@@ -1099,13 +1111,7 @@ func (l *LSMTree) makeRoomForWrite() error {
 	l.flushWALNum = l.walFileNum
 	l.walFileNum = 0
 	l.mem = newMemTableSized(l.opt.WriteBufferSize, l.opt.HashMemTable)
-	if err := l.publishViewLocked(); err != nil {
-		// Rotation already changed the writer's memtable. Stop writes rather
-		// than accepting commits that the previous reader view cannot see.
-		l.bgErr = err
-		l.cond.Broadcast()
-		return err
-	}
+	l.publishViewLocked()
 	l.flushWg.Add(1)
 	go func() {
 		defer l.flushWg.Done()
@@ -1282,9 +1288,7 @@ func (l *LSMTree) installCompactionToLevelLocked(inputs, output []*FileMetaData,
 		cleanup()
 		return err
 	}
-	if err := l.publishViewLocked(); err != nil {
-		return err
-	}
+	l.publishViewLocked()
 	l.retireFiles(inputs)
 	l.completedCompactions.Add(1)
 	for _, f := range inputs {
@@ -1429,13 +1433,14 @@ func (l *LSMTree) replayWALFiles(dir string) error {
 		return number(walFiles[i]) < number(walFiles[j])
 	})
 	for i, wf := range walFiles {
-		seq, err := l.replayOneWAL(dir, wf)
+		newest := i == len(walFiles)-1
+		seq, err := l.replayOneWAL(dir, wf, newest)
 		if seq > l.seqNum {
 			l.seqNum = seq
 		}
 		// A crash can leave only the final record of the last WAL incomplete.
 		// Truncation in earlier sealed WALs or CRC/IO errors are fatal.
-		if err != nil && !(i == len(walFiles)-1 && errors.Is(err, io.ErrUnexpectedEOF)) {
+		if err != nil && !(newest && errors.Is(err, io.ErrUnexpectedEOF)) {
 			return err
 		}
 	}
@@ -1443,13 +1448,14 @@ func (l *LSMTree) replayWALFiles(dir string) error {
 	return nil
 }
 
-func (l *LSMTree) replayOneWAL(dir, filename string) (uint64, error) {
+func (l *LSMTree) replayOneWAL(dir, filename string, newest bool) (uint64, error) {
 	path := filepath.Join(dir, filename)
 	reader, err := NewWalReader(path)
 	if err != nil {
 		return 0, err
 	}
 	defer reader.Close()
+	reader.allowZeroTail = newest
 
 	maxSeq := uint64(0)
 	for {
@@ -1534,9 +1540,7 @@ func (l *LSMTree) flushMemTableSync() error {
 		return err
 	}
 	l.imm = nil
-	if err := l.publishViewLocked(); err != nil {
-		return err
-	}
+	l.publishViewLocked()
 	l.completedFlushes.Add(1)
 	l.flushOutputBytes.Add(int64(meta.FileSize))
 	walNum := l.flushWALNum

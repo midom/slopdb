@@ -4,12 +4,27 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"slopdb/db"
 	sqldb "slopdb/sql"
 )
+
+func TestSplitSQLKeepsTriggerBodyAndRecoversDepth(t *testing.T) {
+	trigger := "CREATE TRIGGER trg AFTER INSERT ON t BEGIN INSERT INTO log VALUES (CASE WHEN NEW.id > 0 THEN 1 ELSE 0 END); END;"
+	for _, comment := range []string{"-- lead\n", "/* lead */ "} {
+		want := []string{comment + trigger, "SELECT 2;"}
+		if got := splitSQL(strings.Join(want, "\n")); !slices.Equal(got, want) {
+			t.Fatalf("split trigger: got %#v, want %#v", got, want)
+		}
+	}
+	want := []string{"SELECT 1);", "SELECT (2);", "SELECT 3;"}
+	if got := splitSQL(strings.Join(want, "\n")); !slices.Equal(got, want) {
+		t.Fatalf("split after unmatched parenthesis: got %#v, want %#v", got, want)
+	}
+}
 
 func TestReviewHasStatementTerminatorTriggerBlock(t *testing.T) {
 	partial := "CREATE TRIGGER trg AFTER INSERT ON t BEGIN INSERT INTO log VALUES (NEW.id);"

@@ -151,6 +151,7 @@ func (db *Database) installLocks(schema *sql.Schema) {
 	db.installReplicaSnapshotHook(schema)
 	schema.SetLockHandler(func(request sql.LockRequest) error { return db.locks.acquire(schema, request) })
 	schema.SetLockGroupHandler(func(requests []sql.LockRequest) error { return db.locks.acquireAll(schema, requests) })
+	schema.SetSavepointLockHandlers(func() int { return db.locks.snapshot(schema) }, func(mark int) { db.locks.restore(schema, mark) })
 }
 
 func (db *Database) statementCatalogLock(schema *sql.Schema, statement sql.Statement) error {

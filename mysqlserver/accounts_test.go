@@ -3,12 +3,39 @@ package mysqlserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"testing"
 
+	"github.com/go-sql-driver/mysql"
 	"slopdb/db"
 	"slopdb/storage"
 )
+
+func TestMySQLAccountAdministrationRequiresGrants(t *testing.T) {
+	s := accountServer(t, t.TempDir())
+	owner := s.open(t, "owner", "owner-password", "compat")
+	mustExec(t, owner, "CREATE USER 'delegator'@'%' IDENTIFIED BY 'password', 'recipient'@'%' IDENTIFIED BY 'password'")
+	delegator := s.open(t, "delegator", "password", "compat")
+	deny := func(query string) {
+		t.Helper()
+		_, err := delegator.Exec(query)
+		var denied *mysql.MySQLError
+		if !errors.As(err, &denied) || denied.Number != 1142 {
+			t.Fatalf("expected an access denial, got %v", err)
+		}
+	}
+	deny("CREATE USER 'account'@'%'")
+	deny("SHOW GRANTS FOR 'recipient'@'%'")
+	grant := "GRANT SELECT ON compat.* TO 'recipient'@'%'"
+	mustExec(t, owner, "GRANT SELECT ON compat.* TO 'delegator'@'%'")
+	deny(grant)
+	mustExec(t, owner, "GRANT SELECT ON compat.* TO 'delegator'@'%' WITH GRANT OPTION")
+	deny("GRANT SELECT ON *.* TO 'recipient'@'%'")
+	mustExec(t, delegator, grant)
+	mustExec(t, owner, "REVOKE GRANT OPTION ON compat.* FROM 'delegator'@'%'")
+	deny("REVOKE SELECT ON compat.* FROM 'recipient'@'%'")
+}
 
 func accountServer(t *testing.T, directory string) *testServer {
 	t.Helper()
