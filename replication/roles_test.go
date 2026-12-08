@@ -95,15 +95,9 @@ func TestPermanentNonVotingReplica(t *testing.T) {
 					time.Sleep(10 * time.Millisecond)
 				}
 				waitApplied(t, restarted, source.applied.Load())
-				for {
-					result, err := restarted.Database().ExecContext(ctx, "SELECT COUNT(*) AS n FROM items")
-					if errors.Is(err, context.Canceled) && ctx.Err() == nil {
-						continue // A late InstallSnapshot cancels the old generation.
-					}
-					if err != nil || len(result.Rows) != 1 || result.Rows[0]["n"].Int != 3 {
-						t.Fatalf("restarted nonvoter read: %+v %v", result, err)
-					}
-					break
+				result, err := readAfterRejoin(ctx, restarted, "SELECT COUNT(*) AS n FROM items", db.ExecOptions{})
+				if err != nil || len(result.Rows) != 1 || result.Rows[0]["n"].Int != 3 {
+					t.Fatalf("restarted nonvoter read: %+v %v", result, err)
 				}
 				if !restarted.Status().NonVoting {
 					t.Fatal("nonvoter role lost on restart")

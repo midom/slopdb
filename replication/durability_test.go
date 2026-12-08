@@ -200,18 +200,9 @@ func TestAsyncReplicaReclonesBeforeVoting(t *testing.T) {
 			if reused {
 				t.Fatal("recovered node reused its volatile application state")
 			}
-			// Raft can still install a snapshot after the out-of-band clone has
-			// published its generation. Replacement cancels active SQL by design;
-			// retry that transition without masking other read failures.
-			for {
-				result, err := restarted.Database().ExecContextWithOptions(ctx, "SELECT COUNT(*) AS n FROM items", db.ExecOptions{ReadBarrier: db.ReadBarrierPrevious})
-				if errors.Is(err, context.Canceled) && ctx.Err() == nil {
-					continue
-				}
-				if err != nil || len(result.Rows) != 1 || result.Rows[0]["n"].Int != 2 {
-					t.Fatalf("re-clone did not retain certified view: %+v %v", result, err)
-				}
-				break
+			result, err := readAfterRejoin(ctx, restarted, "SELECT COUNT(*) AS n FROM items", db.ExecOptions{ReadBarrier: db.ReadBarrierPrevious})
+			if err != nil || len(result.Rows) != 1 || result.Rows[0]["n"].Int != 2 {
+				t.Fatalf("re-clone did not retain certified view: %+v %v", result, err)
 			}
 			if e := source.TransferLeadership(ctx, configs[0].ID); e != nil {
 				t.Fatal(e)
