@@ -2191,6 +2191,7 @@ func (h *mergeHeap) Pop() interface{} {
 type LSMStats struct {
 	WALEnabled                                                                        bool
 	DataBlockReadAttempts, DataBlockReadBytes, DataBlockReadErrors, DecodedBlockBytes int64
+	DecompressedDataBlocks                                                            int64
 	WALRecords, WALPayloadBytes, WALSyncs, WALWriteErrors, WALSyncErrors              int64
 	Memtable, ImmutableMemtable                                                       MemTableStats
 	WriteBufferBytes, BlockCacheCapacityBytes                                         int64

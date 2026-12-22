@@ -34,6 +34,7 @@ func (l *LSMTree) populateStatusLocked(s *LSMStats) {
 		s.DataBlockReadBytes += shard.readBytes.Load()
 		s.DataBlockReadErrors += shard.readErrors.Load()
 		s.DecodedBlockBytes += shard.decodedBytes.Load()
+		s.DecompressedDataBlocks += shard.decompressedBlocks.Load()
 	}
 	s.WALRecords, s.WALPayloadBytes, s.WALSyncs = l.walStats.records.Load(), l.walStats.payloadBytes.Load(), l.walStats.syncs.Load()
 	s.WALWriteErrors, s.WALSyncErrors = l.walStats.writeErrors.Load(), l.walStats.syncErrors.Load()

@@ -193,7 +193,18 @@ func (s *Schema) schemaMultiGetBounded(keys [][]byte, maxBytes int) ([]storage.P
 		if s.statementActive {
 			snapshot = s.statementSnapshot
 		}
-		return s.lsm.GetMultiAtForReaderBounded(keys, snapshot, s.snapshotReader, maxBytes)
+		if s.profile == nil || len(keys) == 0 {
+			return s.lsm.GetMultiAtForReaderBounded(keys, snapshot, s.snapshotReader, maxBytes)
+		}
+		start := time.Now()
+		values, fits, err := s.lsm.GetMultiAtForReaderBounded(keys, snapshot, s.snapshotReader, maxBytes)
+		if fits {
+			elapsed := time.Since(start) / time.Duration(len(keys))
+			for i, v := range values {
+				s.profilePoint(keys[i], v.Value, v.Found, elapsed)
+			}
+		}
+		return values, fits, err
 	}
 	values := make([]storage.PointValue, len(keys))
 	for i, key := range keys {

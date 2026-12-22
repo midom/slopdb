@@ -1,17 +1,17 @@
 # Full-text posting search and field ranking
 
-## Gomw SQL replay
+## Wiki search SQL replay
 
 The baseline is SlopDB `0433b97`. Both builds used Go 1.27.5 on the same
-Linux arm64 host and the same offline Gomw database copy after its collation
+Linux arm64 host and the same offline wiki database copy after its collation
 upgrade. This archived snapshot contains 1,172 pages. The handoff's live
 snapshot contained 7,061 pages. The 45-file SSTable, MANIFEST and OPTIONS
 inventory fingerprint is
 `87321c0309cdff36589730ca8d68effedd8857c17ef12767a9804e3a8ec0b341`.
 The fingerprint hashes sorted file names followed by their SHA-256 digests.
 
-The replay used Gomw's prepared projection and primary-key join with a
-bound limit of 50. The ranked forms projected the compatibility TF-IDF score
+The replay used the application's prepared projection and primary-key join
+with a bound limit of 50. The ranked forms projected the compatibility TF-IDF score
 and used page ID as the final tie-breaker. Each fresh observation used a
 separate process with preparation outside timing. Each warm median used four
 executions after the first execution of that statement on the same connection.

@@ -491,13 +491,13 @@ func (s *Schema) walkAccessRaw(info *TableInfo, needed map[string]bool, paths []
 						it.Next()
 						continue
 					}
-					if covered {
+					if covered && len(it.Value()) > 0 {
 						key, err := s.accessIndexRowKey(p, interval, it.Key().UserKey, it.Value())
 						if err != nil {
 							return err
 						}
 						data := it.Value()
-						if len(data) == 0 || data[0] != 1 {
+						if data[0] != 1 {
 							return fmt.Errorf("invalid covering entry for %s", p.index.Name)
 						}
 						if err := accept(data[1:], key, payloadColumns); err != nil {

@@ -1537,7 +1537,11 @@ func (s *Schema) Explain(stmt *ExplainStmt) (*ResultSet, error) {
 			if tuple.points != nil {
 				seek = "MultiGet"
 			}
-			addRow(seek, 0, 0, 0, tuple.description(), "", "bounded tuple access")
+			comment := "bounded tuple access"
+			if tuple.covered {
+				comment = "bounded covering tuple access"
+			}
+			addRow(seek, 0, 0, 0, tuple.description(), "", comment)
 		} else if point {
 			ordered = true
 			addRow("OpenRead", 0, columnCount, 0, "PRIMARY", "", "table="+tname)

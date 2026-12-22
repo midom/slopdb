@@ -428,11 +428,33 @@ func (s *Schema) coveringRows(stmt *SelectStmt, plan *coveringReadPlan) ([]map[s
 				return nil, err
 			}
 			data := iter.Value()
-			if len(data) == 0 || data[0] != 1 {
+			var row map[string]Value
+			if len(data) == 0 {
+				info := s.tables[plan.index.Table]
+				key, err := s.accessIndexRowKey(&accessPath{info: info, index: plan.index}, interval, iter.Key().UserKey, data)
+				if err != nil {
+					iter.Close()
+					return nil, err
+				}
+				value, found, err := s.schemaGet(key)
+				if err != nil || !found {
+					iter.Close()
+					if err != nil {
+						return nil, err
+					}
+					return nil, fmt.Errorf("missing row for index %s", plan.index.Name)
+				}
+				full := decodeRow(value, info)
+				row = make(map[string]Value, len(plan.info.Columns))
+				for _, col := range plan.info.Columns {
+					row[col.Name] = full[col.Name]
+				}
+			} else if data[0] != 1 {
 				iter.Close()
 				return nil, fmt.Errorf("invalid covering entry for index %s", plan.index.Name)
+			} else {
+				row = decodeRow(data[1:], plan.info)
 			}
-			row := decodeRow(data[1:], plan.info)
 			if needQualified {
 				qualifyAccessRow(row, plan.index.Table, stmt.FromAlias)
 			}

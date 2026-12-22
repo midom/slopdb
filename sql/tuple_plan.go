@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -29,6 +30,7 @@ type tupleReadPlan struct {
 	points                    [][]byte
 	residual                  Expression
 	ordered, reverse, covered bool
+	uniquePoints              bool
 	score                     int
 }
 
@@ -330,6 +332,8 @@ func buildTuplePlan(stmt *SelectStmt, info *TableInfo, idx *IndexInfo, constrain
 	if position == len(columns) && idx == nil {
 		plan.points = starts
 	}
+	plan.uniquePoints = position == len(columns) && accessKeyUnique(idx) &&
+		len(starts) <= 256 && (!variableIndexColumns(info, idx) || len(columns) > 1)
 	bounded := position > 0
 	for _, start := range starts {
 		low, high := start, prefixSuccessor(start)
@@ -358,6 +362,7 @@ func buildTuplePlan(stmt *SelectStmt, info *TableInfo, idx *IndexInfo, constrain
 	plan.intervals = normalizeAccessIntervals(plan.intervals)
 	if plan.points != nil {
 		sort.Slice(plan.points, func(i, j int) bool { return bytes.Compare(plan.points[i], plan.points[j]) < 0 })
+		plan.points = slices.CompactFunc(plan.points, bytes.Equal)
 		plan.score += 64
 	}
 	if position < len(columns) {
@@ -435,6 +440,12 @@ func (s *Schema) tuplePlan(stmt *SelectStmt, info *TableInfo) *tupleReadPlan {
 		if cost < bestCost || cost == bestCost && (best == nil || plan.score > best.score || (plan.score == best.score && best.index != nil && idx.Name < best.index.Name)) {
 			best = plan
 			bestCost = cost
+		}
+	}
+	if best == nil || best.index == nil && best.score == 8 {
+		if intervals := s.likePrimaryIntervals(stmt.Where, info, stmt.FromAlias); intervals != nil {
+			ordered, reverse := tupleOrdered(stmt, info.PKColumns, nil, info)
+			return &tupleReadPlan{info: info, intervals: intervals, residual: stmt.Where, ordered: ordered, reverse: reverse}
 		}
 	}
 	// A non-covering index with large fanout costs more than one row scan.
@@ -600,8 +611,8 @@ func (s *Schema) tupleRows(stmt *SelectStmt, plan *tupleReadPlan, trackKeys bool
 					if err != nil {
 						return err
 					}
-					if plan.covered {
-						if len(data) == 0 || data[0] != 1 {
+					if plan.covered && len(data) > 0 {
+						if data[0] != 1 {
 							return fmt.Errorf("invalid covering entry for %s", plan.index.Name)
 						}
 						data = data[1:]

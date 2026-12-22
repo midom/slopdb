@@ -2,10 +2,12 @@ package sql
 
 import (
 	"bytes"
+	"fmt"
 	"maps"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"slopdb/storage"
 )
@@ -24,15 +26,23 @@ type RowCursor struct {
 	expressions      []selectExprCol
 	physical         *preparedExecutionPlan
 	sourceColumns    []cursorSourceColumn
+	coveringColumns  []cursorSourceColumn
 	sourceFields     int
 	source           map[string]Value
 	condition        map[string]Value
 	iterator         storage.Iterator
 	intervals        []coveringInterval
+	indexPath        *accessPath
+	points           [][]byte
+	pointBatch       []storage.PointValue
+	singleUntil      int
 	position         int
+	advance          bool
 	reverse          bool
 	skipped, emitted int64
 	closed           bool
+	profile          *QueryProfile
+	profileID        int
 }
 
 type cursorSourceColumn struct {
@@ -44,7 +54,39 @@ type cursorSourceColumn struct {
 // OpenRowCursor returns handled=false for operators which need the ordinary
 // executor (joins, grouping, sorting, DISTINCT, views or subqueries). No rows
 // are fetched while opening an eligible cursor.
-func (s *Schema) OpenRowCursor(stmt *SelectStmt) (*RowCursor, bool, error) {
+func (s *Schema) OpenRowCursor(stmt *SelectStmt) (cursor *RowCursor, handled bool, resultErr error) {
+	reason := "blocking query shape"
+	if p := s.profile; p != nil {
+		start := time.Now()
+		defer func() {
+			method, relation := "CursorFallback", stmt.From
+			if cursor != nil {
+				method = "CursorClustered"
+				switch {
+				case cursor.fulltext:
+					method = "CursorFulltext"
+				case cursor.points != nil:
+					method = "CursorPoint"
+				case cursor.indexPath != nil:
+					method, relation = "CursorIndex", stmt.From+"."+cursor.indexPath.index.Name
+					if cursor.coveringColumns != nil {
+						method = "CursorCovering"
+					}
+				}
+			}
+			op := &p.Operators[p.operator(method, relation)]
+			elapsed := float64(time.Since(start)) / float64(time.Millisecond)
+			op.CursorOpenMS += elapsed
+			op.ElapsedMS += elapsed
+			if cursor != nil {
+				cursor.profile, cursor.profileID = p, op.ID
+			} else if resultErr != nil {
+				op.Error = resultErr.Error()
+			} else {
+				op.Detail = reason
+			}
+		}()
+	}
 	if stmt.CalcFoundRows || s.cteScope != nil || stmt.With != nil || stmt.Compound != nil || stmt.materialized != nil {
 		return nil, false, nil
 	}
@@ -62,15 +104,33 @@ func (s *Schema) OpenRowCursor(stmt *SelectStmt) (*RowCursor, bool, error) {
 	}
 	stmt = expandedStatement
 	if !cursorExpressionSafe(s, stmt.Where) {
+		reason = "predicate requires ordinary evaluation"
 		return nil, false, nil
 	}
 	for _, col := range stmt.Columns {
 		if !cursorExpressionSafe(s, col.Expr) {
+			reason = "projection requires ordinary evaluation"
 			return nil, false, nil
 		}
 	}
+	if stmt.prepared != nil {
+		defer s.restorePreparedPlan(s.usePreparedPlan(stmt.prepared, info))
+	}
+	if err := s.validateQuery(stmt, info); err != nil {
+		return nil, true, err
+	}
+	fulltext := hasFulltextCondition(stmt.Where)
+	point, exact := s.primaryKeyLookup(stmt.Where, info.Name, info)
+	var plan *tupleReadPlan
+	if !fulltext && !exact && stmt.Where != nil {
+		plan = s.tuplePlan(stmt, info)
+	}
+	secondary := plan != nil && plan.index != nil && (len(stmt.OrderBy) == 0 || plan.ordered)
 	reverse := false
-	if len(stmt.OrderBy) > 0 {
+	if secondary {
+		reverse = plan.reverse
+	} else if len(stmt.OrderBy) > 0 {
+		reason = "requested order requires sorting"
 		if len(stmt.OrderBy) > len(info.PKColumns) {
 			return nil, false, nil
 		}
@@ -90,11 +150,15 @@ func (s *Schema) OpenRowCursor(stmt *SelectStmt) (*RowCursor, bool, error) {
 			}
 		}
 	}
-	if stmt.prepared != nil {
-		defer s.restorePreparedPlan(s.usePreparedPlan(stmt.prepared, info))
+	if !secondary && plan != nil && plan.index != nil && plan.uniquePoints {
+		reason = "bounded unique index requires sorting"
+		// Sorting a bounded set from a unique key is cheaper than scanning the
+		// clustered table to supply a conflicting order.
+		return nil, false, nil
 	}
-	if err := s.validateQuery(stmt, info); err != nil {
-		return nil, true, err
+	if !fulltext && !exact && plan == nil && boundedSecondaryDisjunction(s, stmt, info) {
+		reason = "bounded disjunction uses more than one access path"
+		return nil, false, nil
 	}
 	c := &RowCursor{schema: s, stmt: stmt, info: info, reverse: reverse}
 	c.columns, c.expressions, _ = s.selectProjection(stmt, info)
@@ -103,7 +167,10 @@ func (s *Schema) OpenRowCursor(stmt *SelectStmt) (*RowCursor, bool, error) {
 	// straight into the caller's output buffers, keeping WHERE-only fields in
 	// a private map. Expressions use a separate, reusable source row instead.
 	physical := &preparedExecutionPlan{}
-	if ok, err := s.preparePhysicalReadProjection(stmt, info, physical); err != nil {
+	if secondary && plan.covered {
+		c.sourceColumns = c.compileSourceColumns(info)
+		c.coveringColumns = c.compileSourceColumns(s.lookups().covering[plan.index])
+	} else if ok, err := s.preparePhysicalReadProjection(stmt, info, physical); err != nil {
 		return nil, true, err
 	} else if ok {
 		c.physical = physical
@@ -111,10 +178,21 @@ func (s *Schema) OpenRowCursor(stmt *SelectStmt) (*RowCursor, bool, error) {
 			c.condition = make(map[string]Value, physical.pointDecodeCount)
 		}
 	} else {
-		c.compileSourceColumns()
+		c.sourceColumns = c.compileSourceColumns(info)
 	}
-	if hasFulltextCondition(stmt.Where) {
+	if fulltext {
 		c.fulltext = true
+		return c, true, nil
+	}
+	if exact {
+		c.points = [][]byte{point}
+		return c, true, nil
+	}
+	if secondary || plan != nil && plan.index == nil {
+		if secondary {
+			c.indexPath = &accessPath{info: info, index: plan.index}
+		}
+		c.points, c.intervals = plan.points, plan.intervals
 		return c, true, nil
 	}
 	prefix := []byte(info.storagePrefix(info.Name))
@@ -153,16 +231,36 @@ func (s *Schema) OpenRowCursor(stmt *SelectStmt) (*RowCursor, bool, error) {
 	return c, true, nil
 }
 
+func boundedSecondaryDisjunction(s *Schema, stmt *SelectStmt, info *TableInfo) bool {
+	if b, ok := stmt.Where.(*BinaryExpr); !ok || b.Op != "OR" && b.Op != "AND" {
+		return false
+	}
+	paths := s.accessPaths(localAccessPredicate(stmt.Where, stmt.From, stmt.FromAlias), info)
+	if len(paths) < 2 {
+		return false
+	}
+	secondary := false
+	for _, path := range paths {
+		if !path.complete || !path.uniqueEquality || !accessKeyUnique(path.index) ||
+			len(path.points)+len(path.intervals) != 1 ||
+			variableIndexColumns(info, path.index) && len(path.index.columnNames()) == 1 {
+			return false
+		}
+		secondary = secondary || path.index != nil
+	}
+	return secondary
+}
+
 // Expression and aliased projections need a private source row, but only the
 // columns referenced by their expressions or WHERE need decoding. Keep its
 // qualification keys and declaration metadata stable for the cursor lifetime.
-func (c *RowCursor) compileSourceColumns() {
-	needed := make([]bool, len(c.info.Columns))
+func (c *RowCursor) compileSourceColumns(info *TableInfo) []cursorSourceColumn {
+	needed := make([]bool, len(info.Columns))
 	mark := func(expression Expression) {
 		_ = walkExpression(expression, func(expression Expression) (bool, error) {
 			if ref, ok := expression.(*ColumnRefExpr); ok {
 				name := strings.ToLower(ref.Name)
-				for i, column := range c.info.Columns {
+				for i, column := range info.Columns {
 					if name == column.Name || strings.HasSuffix(name, "."+column.Name) {
 						needed[i] = true
 					}
@@ -186,9 +284,9 @@ func (c *RowCursor) compileSourceColumns() {
 	if alias == "" {
 		alias = c.stmt.From
 	}
-	c.sourceColumns = make([]cursorSourceColumn, len(c.info.Columns))
-	for i, column := range c.info.Columns {
-		m := &c.sourceColumns[i]
+	columns := make([]cursorSourceColumn, len(info.Columns))
+	for i, column := range info.Columns {
+		m := &columns[i]
 		m.name, m.decode = column.Name, needed[i]
 		if !m.decode {
 			continue
@@ -204,18 +302,19 @@ func (c *RowCursor) compileSourceColumns() {
 			}
 		}
 	}
+	return columns
 }
 
 // The map is entirely cursor-private, so no field cleanup or qualification-key
 // construction is needed per row. BLOB decoding reuses each source field's own
 // buffer; projection copies it before anything reaches a caller-owned result.
-func (c *RowCursor) decodeSourceRow(data []byte) map[string]Value {
+func (c *RowCursor) decodeSourceRow(data []byte, columns []cursorSourceColumn) map[string]Value {
 	if c.source == nil {
 		c.source = make(map[string]Value, c.sourceFields)
 	}
 	offset := 0
-	for i := range c.sourceColumns {
-		column := &c.sourceColumns[i]
+	for i := range columns {
+		column := &columns[i]
 		if !column.decode {
 			if offset < len(data) {
 				offset += skipPointValue(data[offset:])
@@ -265,7 +364,77 @@ func cursorOrderColumn(stmt *SelectStmt, name string) string {
 	return coveringColumn(name, stmt.From, stmt.FromAlias)
 }
 
+func (c *RowCursor) nextPoint() ([]byte, bool, error) {
+	for c.position < len(c.points) {
+		if err := c.schema.checkInterrupt(); err != nil {
+			return nil, false, err
+		}
+		if len(c.pointBatch) > 0 {
+			point := c.pointBatch[0]
+			c.pointBatch[0] = storage.PointValue{}
+			c.pointBatch = c.pointBatch[1:]
+			c.position++
+			if point.Found {
+				return point.Value, true, nil
+			}
+			continue
+		}
+		index := c.position
+		if c.reverse {
+			index = len(c.points) - c.position - 1
+		}
+		if c.position >= c.singleUntil && c.stmt.Limit != 1 && len(c.points)-c.position > 1 {
+			size := min(32, len(c.points)-c.position)
+			var keys [][]byte
+			if c.reverse {
+				keys = append([][]byte(nil), c.points[index-size+1:index+1]...)
+				slices.Reverse(keys)
+			} else {
+				keys = c.points[index : index+size]
+			}
+			batch, fits, err := c.schema.schemaMultiGetBounded(keys, int(min(c.schema.memoryBudget()/4, 1<<20)))
+			if err != nil {
+				return nil, false, err
+			}
+			if fits {
+				c.pointBatch = batch
+				continue
+			}
+			c.singleUntil = c.position + size
+		}
+		c.position++
+		value, found, err := c.schema.schemaGet(c.points[index])
+		if found || err != nil {
+			return value, found, err
+		}
+	}
+	return nil, false, nil
+}
+
+func (c *RowCursor) decodeCursorRow(data []byte, columns []cursorSourceColumn, dst map[string]Value) (row, out map[string]Value) {
+	if c.profile != nil {
+		c.profile.Operators[c.profileID].BytesDecoded += int64(len(data))
+	}
+	if c.physical == nil {
+		return c.decodeSourceRow(data, columns), dst
+	}
+	if c.condition == nil {
+		out = decodePointRowInto(data, c.info, c.physical, dst)
+		return out, out
+	}
+	out = decodePointProjectionInto(data, c.info, c.physical, dst, c.condition)
+	return c.condition, out
+}
+
 func (c *RowCursor) nextSourceRow(dst map[string]Value) (row, out map[string]Value, found bool, err error) {
+	if c.points != nil {
+		data, found, err := c.nextPoint()
+		if err != nil || !found {
+			return nil, dst, false, err
+		}
+		row, out = c.decodeCursorRow(data, c.sourceColumns, dst)
+		return row, out, true, nil
+	}
 	if c.fulltext && !c.fulltextOpened {
 		c.fulltextOpened = true
 		keys, used, err := c.schema.fulltextCandidates(c.stmt.Where, c.info)
@@ -274,16 +443,19 @@ func (c *RowCursor) nextSourceRow(dst map[string]Value) (row, out map[string]Val
 		}
 		if used {
 			for key := range keys {
-				k := []byte(key)
-				c.intervals = append(c.intervals, coveringInterval{k, append(copyBytes(k), 0)})
+				c.points = append(c.points, []byte(key))
 			}
-			sort.Slice(c.intervals, func(i, j int) bool { return bytes.Compare(c.intervals[i].lower, c.intervals[j].lower) < 0 })
+			slices.SortFunc(c.points, bytes.Compare)
+			return c.nextSourceRow(dst)
 		} else {
 			prefix := []byte(c.info.storagePrefix(c.info.Name))
 			c.intervals = []coveringInterval{{prefix, prefixSuccessor(prefix)}}
 		}
 	}
 	for {
+		if err := c.schema.checkInterrupt(); err != nil {
+			return nil, dst, false, err
+		}
 		if c.iterator == nil {
 			if c.position >= len(c.intervals) {
 				return nil, dst, false, nil
@@ -295,27 +467,47 @@ func (c *RowCursor) nextSourceRow(dst map[string]Value) (row, out map[string]Val
 			interval := c.intervals[position]
 			c.position++
 			c.iterator = c.schema.newCursorRangeIterator(interval.lower, interval.upper, c.reverse)
-		}
-		if c.iterator.Valid() {
-			// Decode before moving: streaming storage iterators may lend their
-			// encoded value only until Next/Prev. Decoded values own their bytes.
-			data := c.iterator.Value()
-			if c.physical != nil {
-				if c.condition == nil {
-					out = decodePointRowInto(data, c.info, c.physical, dst)
-					row = out
-				} else {
-					out = decodePointProjectionInto(data, c.info, c.physical, dst, c.condition)
-					row = c.condition
-				}
-			} else {
-				row, out = c.decodeSourceRow(data), dst
+			if c.profile != nil {
+				c.profile.Operators[c.profileID].IteratorSeeks++
 			}
+		}
+		if c.advance {
 			if c.reverse {
 				c.iterator.Prev()
 			} else {
 				c.iterator.Next()
 			}
+			c.advance = false
+			if c.profile != nil {
+				c.profile.Operators[c.profileID].IteratorAdvances++
+			}
+		}
+		if c.iterator.Valid() {
+			data := c.iterator.Value()
+			c.advance = true
+			columns := c.sourceColumns
+			if c.indexPath != nil {
+				if c.coveringColumns != nil && len(data) > 0 {
+					if data[0] != 1 {
+						return nil, dst, false, fmt.Errorf("invalid covering entry for %s", c.indexPath.index.Name)
+					}
+					data, columns = data[1:], c.coveringColumns
+				} else {
+					key, err := c.schema.accessIndexRowKey(c.indexPath, c.intervals[c.intervalPosition()], c.iterator.Key().UserKey, data)
+					if err != nil {
+						return nil, dst, false, err
+					}
+					data, found, err = c.schema.schemaGet(key)
+					if err != nil {
+						return nil, dst, false, err
+					}
+					if !found {
+						return nil, dst, false, fmt.Errorf("missing row for index %s", c.indexPath.index.Name)
+					}
+				}
+			}
+			// Decode the borrowed payload before the next call advances.
+			row, out = c.decodeCursorRow(data, columns, dst)
 			return row, out, true, nil
 		}
 		err := storage.IteratorError(c.iterator)
@@ -325,6 +517,13 @@ func (c *RowCursor) nextSourceRow(dst map[string]Value) (row, out map[string]Val
 			return nil, dst, false, err
 		}
 	}
+}
+
+func (c *RowCursor) intervalPosition() int {
+	if c.reverse {
+		return len(c.intervals) - c.position
+	}
+	return c.position - 1
 }
 func (c *RowCursor) Columns() []ColumnDef {
 	columns := append([]ColumnDef(nil), c.columns...)
@@ -413,9 +612,29 @@ func (c *RowCursor) Next() (map[string]Value, bool, error) {
 // never alias storage pages or the cursor's private source and condition rows.
 // Each BLOB buffer in dst must be independently owned, without aliases to
 // another destination field.
-func (c *RowCursor) NextInto(dst map[string]Value) (map[string]Value, bool, error) {
+func (c *RowCursor) NextInto(dst map[string]Value) (result map[string]Value, foundResult bool, resultErr error) {
 	if c.closed {
 		return nil, false, nil
+	}
+	if p := c.profile; p != nil {
+		p.Operators[c.profileID].NextCalls++
+		start := time.Now()
+		defer func() {
+			op := &p.Operators[c.profileID]
+			elapsed := float64(time.Since(start)) / float64(time.Millisecond)
+			op.ElapsedMS += elapsed
+			if op.NextCalls == 1 {
+				op.FirstNextMS = elapsed
+			}
+			if foundResult {
+				op.RowsReturned++
+			}
+			if resultErr != nil {
+				op.Error = resultErr.Error()
+			} else if !foundResult {
+				op.ExhaustionMS += elapsed
+			}
+		}()
 	}
 	if err := c.schema.checkInterrupt(); err != nil {
 		c.Close()
@@ -502,7 +721,8 @@ func (c *RowCursor) Close() {
 			c.iterator = nil
 		}
 		c.source, c.condition = nil, nil
-		c.sourceColumns = nil
+		c.sourceColumns, c.coveringColumns = nil, nil
+		c.pointBatch = nil
 		c.schema.clearSelectCaches()
 	}
 }

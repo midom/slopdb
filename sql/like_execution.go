@@ -63,6 +63,109 @@ func compileLikeKind(pattern string, escape byte, sensitive, binary bool) likePa
 	return p
 }
 
+// likePrimaryIntervals bounds a LIKE on a byte-ordered clustered TEXT key.
+// Native LIKE folds only ASCII. Expand its case variants to a fixed limit
+// and shorten the prefix when another letter would exceed that limit.
+// LIKE itself remains a residual, including for exact-looking patterns.
+func (s *Schema) likePrimaryIntervals(where Expression, info *TableInfo, alias string) []coveringInterval {
+	if len(info.PKColumns) == 0 || s.expressionMySQL() || !hasLikePrefixTerm(where) {
+		return nil
+	}
+	name := info.PKColumns[0]
+	var col ColumnDef
+	for _, candidate := range info.Columns {
+		if candidate.Name == name {
+			col = candidate
+			break
+		}
+	}
+	collation := info.columnCollation(name)
+	if col.ColType != ColText || len(col.EnumValues) != 0 ||
+		(!col.Binary || col.Collation != "") && collation != "" && collation != BinaryCollation {
+		return nil
+	}
+	branches, ok := accessBranches(where)
+	if !ok {
+		return nil
+	}
+	intervals := make([]coveringInterval, 0, len(branches))
+	base := []byte(info.storagePrefix(info.Name))
+	for _, branch := range branches {
+		var prefixes []string
+		for _, term := range andTerms(branch) {
+			predicate, ok := term.(*BinaryExpr)
+			if !ok || predicate.Op != "LIKE" && predicate.Op != "ILIKE" {
+				continue
+			}
+			ref, refOK := predicate.Left.(*ColumnRefExpr)
+			pattern, patOK := predicate.Right.(*LiteralExpr)
+			if !refOK || coveringColumn(ref.Name, info.Name, alias) != name || !patOK ||
+				pattern.Value.Type != ColText || !plainKeyEqualityValue(pattern.Value) {
+				continue
+			}
+			p := compileLikeMode(pattern.Value.Text, predicate.Escape, s.PostgresMode() && predicate.Op == "LIKE")
+			if next := p.literalPrefixes(); len(next) > 0 && (len(prefixes) == 0 || len(next[0]) > len(prefixes[0])) {
+				prefixes = next
+			}
+		}
+		if len(prefixes) == 0 || len(intervals)+len(prefixes) > 256 {
+			return nil
+		}
+		for _, prefix := range prefixes {
+			low := appendClusteredValue(copyBytes(base), NewTextValue(prefix))
+			low = low[:len(low)-2] // omit the component terminator
+			intervals = append(intervals, coveringInterval{low, prefixSuccessor(low)})
+		}
+	}
+	return normalizeAccessIntervals(intervals)
+}
+
+func hasLikePrefixTerm(expr Expression) bool {
+	b, ok := expr.(*BinaryExpr)
+	if !ok {
+		return false
+	}
+	switch b.Op {
+	case "LIKE", "ILIKE":
+		return true
+	case "AND", "OR":
+		return hasLikePrefixTerm(b.Left) || hasLikePrefixTerm(b.Right)
+	}
+	return false
+}
+
+func (p likePattern) literalPrefixes() []string {
+	if !p.valid {
+		return nil
+	}
+	// Keep the literal prefix cheap even for unusually large patterns.
+	const maxVariants = 64
+	prefixes := []string{""}
+	for _, token := range p.tokens {
+		if token.wild || token.r == utf8.RuneError || len(prefixes[0]) >= 256 {
+			break // RuneError can also match an invalid UTF-8 byte.
+		}
+		text := string(token.r)
+		if !p.sensitive && token.r >= 'a' && token.r <= 'z' {
+			if len(prefixes) >= maxVariants {
+				break
+			}
+			for i, prefix := range prefixes {
+				prefixes[i] = prefix + text
+				prefixes = append(prefixes, prefix+string(token.r-('a'-'A')))
+			}
+		} else {
+			for i := range prefixes {
+				prefixes[i] += text
+			}
+		}
+	}
+	if prefixes[0] == "" {
+		return nil
+	}
+	return prefixes
+}
+
 // Greedy wildcard matching uses byte positions at rune boundaries. It retains
 // ASCII-only case folding, Unicode '_', escapes, and matching across newlines,
 // without allocating a dynamic-programming matrix for every input string.

@@ -27,6 +27,7 @@ type blockCacheShard struct {
 	closed, evicted                                   bool
 	hits, misses                                      atomic.Int64
 	readAttempts, readBytes, readErrors, decodedBytes atomic.Int64
+	decompressedBlocks                                atomic.Int64
 	admissionSkips                                    atomic.Int64
 	padding                                           [16]byte
 }

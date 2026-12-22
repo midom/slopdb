@@ -62,6 +62,9 @@ func (r *SSTableReader) readBlockBytes(offset, size uint64) ([]byte, *blockDecod
 		decoded = nil
 	}
 	if data[len(data)-1] != kNoCompression {
+		if counters != nil {
+			counters.decompressedBlocks.Add(1)
+		}
 		if !compressed {
 			r.hasCompressedBlocks.Store(true)
 		}

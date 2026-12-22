@@ -97,7 +97,8 @@ func lsmVariables(s storage.LSMStats, pattern *string) map[string]string {
 		"cache.arena_bytes": s.BlockCacheArenaBytes, "cache.arena_in_use_bytes": s.BlockCacheArenaInUseBytes, "cache.arena_failures": s.BlockCacheArenaFailures,
 		"table_cache.hits": s.CacheHits, "table_cache.misses": s.CacheMisses, "table_cache.readers": int64(s.CachedTableReaders), "table_cache.loading": int64(s.LoadingTableReaders), "table_cache.capacity": int64(s.MaxOpenFiles), "table_cache.point_index_bytes": s.PointIndexBytes,
 		"read.data_block_attempts": s.DataBlockReadAttempts, "read.data_block_bytes": s.DataBlockReadBytes, "read.data_block_errors": s.DataBlockReadErrors, "read.decoded_block_bytes": s.DecodedBlockBytes,
-		"snapshots.transaction_pins": int64(s.SnapshotPins), "snapshots.reader_pins": int64(s.ReaderSnapshotPins),
+		"read.decompressed_data_blocks": s.DecompressedDataBlocks,
+		"snapshots.transaction_pins":    int64(s.SnapshotPins), "snapshots.reader_pins": int64(s.ReaderSnapshotPins),
 	} {
 		integer(k, n)
 	}

@@ -53,8 +53,16 @@ type OperatorProfile struct {
 	PeakBufferedRows     int64   `json:"peak_buffered_rows,omitempty"`
 	PointLookups         int64   `json:"point_lookups"`
 	BytesRead            int64   `json:"bytes_read"`
+	IteratorSeeks        int64   `json:"iterator_seeks,omitempty"`
+	IteratorAdvances     int64   `json:"iterator_advances,omitempty"`
+	BytesDecoded         int64   `json:"bytes_decoded,omitempty"`
+	CursorOpenMS         float64 `json:"cursor_open_ms,omitempty"`
+	FirstNextMS          float64 `json:"first_next_ms,omitempty"`
+	ExhaustionMS         float64 `json:"exhaustion_ms,omitempty"`
+	NextCalls            int64   `json:"next_calls,omitempty"`
 	ElapsedMS            float64 `json:"elapsed_ms"`
 	Error                string  `json:"error,omitempty"`
+	Detail               string  `json:"detail,omitempty"`
 }
 
 // StartQueryProfile enables metrics only on this serialized session. A caller
