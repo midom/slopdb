@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sort"
@@ -14,8 +15,9 @@ type subqueryMemo struct {
 }
 
 type subqueryMembership struct {
-	values  map[string]bool
-	hasNull bool
+	values   map[string]bool
+	hasNull  bool
+	pairwise bool
 }
 
 // Resolve names lexically, including references inside nested query blocks.
@@ -118,6 +120,11 @@ func (s *Schema) subqueryDependencies(stmt *SelectStmt) ([]string, bool) {
 			visit(o.Expr, true)
 		}
 		visit(q.Having, true)
+		for _, window := range q.Windows {
+			for _, expr := range windowExpressions(window.Spec) {
+				visit(expr, false)
+			}
+		}
 	}
 	query(stmt, nil)
 	names := make([]string, 0, len(free))
@@ -254,8 +261,7 @@ func (s *Schema) executeSubqueryMode(sub *SelectStmt, outer map[string]Value, ex
 					memo = nil
 					break
 				}
-				// Preserve type: correlated literals can apply column affinity differently.
-				bytes = appendValue(bytes, v)
+				bytes = appendSubqueryMemoValue(bytes, v)
 			}
 			key = string(bytes)
 			if memo != nil {
@@ -286,6 +292,33 @@ func (s *Schema) executeSubqueryMode(sub *SelectStmt, outer map[string]Value, ex
 		memo.resultRows += len(rs.Rows)
 	}
 	return rs, err
+}
+
+// Correlated expressions observe more than a value's physical row encoding:
+// comparison flags, logical types and exact numeric provenance can change the
+// answer even when the stored bytes are identical. Keep those distinctions and
+// length-prefix every annotation so composite dependency keys stay unambiguous.
+func appendSubqueryMemoValue(buf []byte, value Value) []byte {
+	buf = appendValue(buf, value)
+	buf = binary.AppendVarint(buf, int64(value.Type))
+	var flags byte
+	if value.Binary {
+		flags |= 1
+	}
+	if value.EnumValue {
+		flags |= 2
+	}
+	if value.HexLiteral {
+		flags |= 4
+	}
+	buf = append(buf, flags)
+	buf = binary.AppendUvarint(buf, uint64(value.SemanticType))
+	buf = binary.AppendVarint(buf, value.EnumOrdinal)
+	for _, text := range []string{string(value.Collation), value.PGType, value.NumericText, value.NumericExact} {
+		buf = binary.AppendUvarint(buf, uint64(len(text)))
+		buf = append(buf, text...)
+	}
+	return buf
 }
 
 func (s *Schema) clearSelectCaches() {
@@ -408,6 +441,7 @@ func (s *Schema) membership(rs *ResultSet) *subqueryMembership {
 			m.hasNull = true
 		} else {
 			m.values[string(s.appendEqualityKey(nil, v))] = true
+			m.pairwise = m.pairwise || membershipNeedsPairwise(v)
 		}
 	}
 	if s.selectDepth > 0 && len(s.subquerySets) < 4096 {
@@ -417,6 +451,13 @@ func (s *Schema) membership(rs *ResultSet) *subqueryMembership {
 		s.subquerySets[rs] = m
 	}
 	return m
+}
+
+// These annotations make equality depend on both operands. Independently
+// normalized hash keys cannot implement a binary override, a chosen collation,
+// or an ENUM-to-number comparison.
+func membershipNeedsPairwise(value Value) bool {
+	return value.Binary || value.Collation != "" || value.EnumValue
 }
 
 func typedIndexEquality(expr Expression, info *TableInfo) bool {

@@ -145,9 +145,7 @@ func normalizePostgresColumnValue(v Value, col ColumnDef) (Value, error) {
 // the catalog and restore it when rows are decoded.
 func CastPostgresValue(v Value, target string) (Value, error) {
 	name := strings.ToUpper(strings.TrimSpace(target))
-	if strings.HasPrefix(name, "PG_CATALOG.") {
-		name = strings.TrimPrefix(name, "PG_CATALOG.")
-	}
+	name = strings.TrimPrefix(name, "PG_CATALOG.")
 	if v.Null {
 		v = v.WithDeclaredType(name)
 		return v, nil
@@ -343,7 +341,7 @@ func postgresTemporalValue(v Value, name string, oid uint32) (Value, error) {
 	if (oid == 1082 || oid == 1114 || oid == 1184) && (text == "infinity" || text == "-infinity") {
 		return NewTextValue(text), nil
 	}
-	layouts := []string{}
+	var layouts []string
 	switch oid {
 	case 1082:
 		layouts = []string{"2006-01-02", "2006-1-2", "2006-01-02 15:04:05.999999999", "2006-01-02 15:04:05.999999999Z07:00", "2006-01-02 15:04:05.999999999Z07"}

@@ -101,23 +101,26 @@ func TestHeapBlockCacheOwnsDecodeScratch(t *testing.T) {
 	defer c.close()
 	key := blockCacheKey{table: 1}
 	buffer := blockDecodeBuffers.Get().(*blockDecodeBuffer)
-	clear(buffer[:])
-	buffer[0] = 42
-	r := borrowedBlockReader(buffer[:64])
+	builder := NewBlockBuilder(128)
+	builder.Add([]byte("key"), []byte{42})
+	encoded := builder.Finish()
+	want := encoded[:len(encoded)-4]
+	copy(buffer[:], want)
+	r := borrowedBlockReader(buffer[:len(want)])
 	r.decodeBuffer = buffer
 	c.addReader(key, r)
 	// The private input still belongs to the caller until release. A heap
 	// cache entry must not retain this slice or the pooled reader object.
-	buffer[0] = 43
+	buffer[0] ^= 1
 	r.release()
 	held, found := c.lookupReader(key, false)
-	if !found || held.data[0] != 42 || held.arena != nil || held.decodeBuffer != nil || held.pooled {
+	if !found || !bytes.Equal(held.data, want) || held.arena != nil || held.decodeBuffer != nil || held.pooled {
 		t.Fatal("heap cache retained private decode scratch")
 	}
 	held.release()
 	c.close()
 	runtime.GC()
-	if held.data[0] != 42 {
+	if !bytes.Equal(held.data, want) {
 		t.Fatal("heap borrower changed after release, close or GC")
 	}
 }

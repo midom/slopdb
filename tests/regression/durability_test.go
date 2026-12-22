@@ -166,7 +166,8 @@ func TestDurabilityWriteErrors(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(dir, fmt.Sprintf("%d.sst", d.Stats().FileNum)), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if d.Close() == nil || d.Close() == nil {
+		firstClose, repeatedClose := d.Close(), d.Close()
+		if firstClose == nil || repeatedClose == nil {
 			t.Fatal("Close discarded SSTable flush error")
 		}
 		requireNoWAL(t, dir)

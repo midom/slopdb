@@ -11,6 +11,49 @@ import (
 func sameConstraint(a, b ConstraintDef) bool {
 	return a.Kind == b.Kind && (a.Kind == "PRIMARY" || a.Inline == b.Inline) && slices.Equal(a.Columns, b.Columns) && slices.Equal(a.PrefixLengths, b.PrefixLengths) && a.CheckSQL == b.CheckSQL && a.DefinitionDialect == b.DefinitionDialect && a.RefTable == b.RefTable && slices.Equal(a.RefColumns, b.RefColumns) && a.OnDelete == b.OnDelete && a.OnUpdate == b.OnUpdate && a.Deferrable == b.Deferrable && a.InitiallyDeferred == b.InitiallyDeferred
 }
+
+func (s *Schema) renameTableConstraint(info *TableInfo, oldName, newName string) error {
+	for _, constraint := range info.Constraints {
+		if constraint.Name == newName {
+			return fmt.Errorf("constraint %s already exists", newName)
+		}
+	}
+	position := slices.IndexFunc(info.Constraints, func(c ConstraintDef) bool { return c.Name == oldName })
+	if position < 0 {
+		return fmt.Errorf("constraint %s does not exist", oldName)
+	}
+	constraint := &info.Constraints[position]
+	if constraint.Kind == "FOREIGN" {
+		// Resolve generated names before changing the common descriptor. The
+		// foreign-key definitions also carry names and feed runtime lookups.
+		for i, fk := range tableForeignKeys(info)[:len(info.ForeignKeys)] {
+			if fk.Name == oldName {
+				info.ForeignKeys[i].Name = newName
+			}
+		}
+		oldID := foreignConstraintID(info, ForeignKeyDef{Name: oldName})
+		if deferred, exists := s.foreignConstraintModes[oldID]; exists {
+			delete(s.foreignConstraintModes, oldID)
+			s.foreignConstraintModes[foreignConstraintID(info, ForeignKeyDef{Name: newName})] = deferred
+		}
+	}
+	if constraint.Inline && len(constraint.Columns) == 1 {
+		for i := range info.Columns {
+			column := &info.Columns[i]
+			if column.Name == constraint.Columns[0] {
+				if column.ConstraintNames == nil {
+					column.ConstraintNames = make(map[string]string)
+				}
+				column.ConstraintNames[constraint.Kind] = newName
+				break
+			}
+		}
+	}
+	constraint.Name = newName
+	s.catalogLookup = nil
+	return nil
+}
+
 func (s *Schema) initializeConstraintNames(info *TableInfo, createIndexes ...bool) error {
 	build := len(createIndexes) == 0 || createIndexes[0]
 	used := make(map[int]bool)

@@ -321,6 +321,7 @@ func (p *schemaChangePlanner) alter(st *AlterTableStmt, online bool) error {
 			return err
 		}
 		lengthOnly := st.Column.ColType == col.ColType && (col.ColType == ColText || col.ColType == ColBlob) &&
+			!col.FixedBinary && !st.Column.FixedBinary &&
 			st.Column.Length > 0 && st.Using == nil && !(st.Column.Binary && !col.Binary)
 		if st.AllowExisting && (!lengthOnly || (col.Length > 0 && st.Column.Length >= col.Length)) {
 			return fmt.Errorf("ALLOW EXISTING requires a shorter VARCHAR or VARBINARY length without conversion")

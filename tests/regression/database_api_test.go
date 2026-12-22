@@ -55,7 +55,7 @@ func TestDatabaseAPI(testT *testing.T) {
 	if r.Rows[0]["n"].Int != 500 {
 		testState.t.Fatalf("%v", "500 rows persistence")
 	}
-	testState.t.Log(fmt.Sprint("PASS 500-row persistence and fragmented atomic commit"))
+	testState.t.Log("PASS 500-row persistence and fragmented atomic commit")
 	var wg sync.WaitGroup
 	for g := 0; g < 4; g++ {
 		wg.Add(1)
@@ -71,7 +71,7 @@ func TestDatabaseAPI(testT *testing.T) {
 		}(g)
 	}
 	wg.Wait()
-	testState.t.Log(fmt.Sprint("PASS concurrent database API and metadata access"))
+	testState.t.Log("PASS concurrent database API and metadata access")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, e = d.ExecContext(ctx, "INSERT INTO t VALUES(501,'bad')")
@@ -91,13 +91,13 @@ func TestDatabaseAPI(testT *testing.T) {
 	}
 	_, e = d.Exec("SELECT 1")
 	databaseAPIMust(testState, e)
-	testState.t.Log(fmt.Sprint("PASS context cancellation and executor reuse"))
+	testState.t.Log("PASS context cancellation and executor reuse")
 	databaseAPIMust(testState, d.Close())
 	_, e = d.Exec("SELECT 1")
 	if e == nil {
 		testState.t.Fatalf("%v", "exec after close")
 	}
-	testState.t.Log(fmt.Sprint("PASS closed API rejected"))
+	testState.t.Log("PASS closed API rejected")
 	dir = testState.path("godb_review_scanerr")
 	os.RemoveAll(dir)
 	o2 := storage.DefaultOptions()
@@ -125,5 +125,5 @@ func TestDatabaseAPI(testT *testing.T) {
 		testState.t.Fatalf("%v", "iterator read corruption ignored")
 	}
 	databaseAPIMust(testState, d.Close())
-	testState.t.Log(fmt.Sprint("PASS iterator corruption returned as query error"))
+	testState.t.Log("PASS iterator corruption returned as query error")
 }

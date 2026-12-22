@@ -81,5 +81,5 @@ func TestPrimaryKeyLocking(testT *testing.T) {
 	primaryKeyLockingMust(testState, a.Close())
 	primaryKeyLockingMust(testState, b.Close())
 	primaryKeyLockingMust(testState, d.Close())
-	testState.t.Log(fmt.Sprint("PASS integer/real/text PK lock equivalence, deletes, PK changes, indexed updates, failed-statement shared-lock downgrade and release"))
+	testState.t.Log("PASS integer/real/text PK lock equivalence, deletes, PK changes, indexed updates, failed-statement shared-lock downgrade and release")
 }

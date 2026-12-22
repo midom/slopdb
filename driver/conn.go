@@ -124,7 +124,7 @@ func (c *conn) ResetSession(ctx context.Context) error {
 		c.bad = true
 		return e
 	}
-	session, e := c.database.NewSession()
+	session, e := c.database.NewSessionContext(ctx)
 	if e != nil {
 		c.bad = true
 		return e

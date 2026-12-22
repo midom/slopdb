@@ -65,7 +65,7 @@ func renameJoinedMutation(stmt Statement, table, newTable, oldCol, newCol string
 	}
 	renameViewSelect(&query, table, newTable, oldCol, newCol, renameOperation(oldCol))
 	if trigger {
-		rewriteSelectTriggerRefs(&query, table, newTable, oldCol, newCol)
+		rewriteQueryTriggerRefs(&query, table, newTable, oldCol, newCol)
 	}
 	if update != nil {
 		for i := range update.Set {

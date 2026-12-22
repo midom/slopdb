@@ -198,7 +198,7 @@ func TestRequiredTLSCancellation(t *testing.T) {
 	request := binary.BigEndian.AppendUint32(nil, 16)
 	request = binary.BigEndian.AppendUint32(request, cancelRequest)
 	request = binary.BigEndian.AppendUint32(request, waiting.PgConn().PID())
-	request = binary.BigEndian.AppendUint32(request, waiting.PgConn().SecretKey())
+	request = append(request, waiting.PgConn().SecretKey()...)
 	// Even possession of the cancellation token cannot bypass required TLS.
 	plain, err := net.Dial("tcp", s.address)
 	if err != nil {

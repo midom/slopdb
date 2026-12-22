@@ -70,5 +70,5 @@ func TestSnapshotRelease(testT *testing.T) {
 	if n != 1 {
 		testState.t.Fatalf("%v", fmt.Sprintf("obsolete versions retained=%d", n))
 	}
-	testState.t.Log(fmt.Sprint("PASS snapshot reference counts and obsolete version reclamation"))
+	testState.t.Log("PASS snapshot reference counts and obsolete version reclamation")
 }

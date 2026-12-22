@@ -14,7 +14,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        go: ['1.22.x', 'stable']
+        go: ['1.26.x', 'stable']
+    env:
+      GOTOOLCHAIN: local
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -26,3 +28,24 @@ jobs:
       - run: go vet ./...
       - run: go test ./... -count=1 -timeout 10m
       - run: go test -race ./... -count=1 -timeout 10m
+
+  analysis:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: ['.', 'cmd/tpcc/compare', 'cmd/tpch/duckdb']
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache-dependency-path: '**/go.sum'
+      - run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+      # Nil contexts are intentional compatibility cases in API regression tests.
+      - run: staticcheck -checks='SA*,S*,-SA1012' ./...
+      - run: govulncheck ./...

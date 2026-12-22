@@ -38,6 +38,17 @@ func (r *copyRecords) next(n int) ([]copyField, error) {
 	total := 0
 	quoted := false
 	any := false
+	rawBytes := 0
+	readByte := func() (byte, error) {
+		b, err := r.reader.ReadByte()
+		if err == nil {
+			rawBytes++
+			if rawBytes > r.limit {
+				return 0, &protocolError{"54000", "COPY record exceeds maximum packet size"}
+			}
+		}
+		return b, err
+	}
 	appendByte := func(b byte) error {
 		total++
 		if total > r.limit {
@@ -47,7 +58,7 @@ func (r *copyRecords) next(n int) ([]copyField, error) {
 		return nil
 	}
 	for {
-		b, err := r.reader.ReadByte()
+		b, err := readByte()
 		if err == io.EOF {
 			if quoted {
 				return nil, &protocolError{"22P04", "unterminated CSV quoted field"}
@@ -71,7 +82,10 @@ func (r *copyRecords) next(n int) ([]copyField, error) {
 				if b == c.escape {
 					next, e := r.reader.Peek(1)
 					if e == nil && (next[0] == c.escape || next[0] == c.quote) {
-						b, _ = r.reader.ReadByte()
+						b, e = readByte()
+						if e != nil {
+							return nil, e
+						}
 						if e = appendByte(b); e != nil {
 							return nil, e
 						}
@@ -96,7 +110,7 @@ func (r *copyRecords) next(n int) ([]copyField, error) {
 			if err = appendByte(b); err != nil {
 				return nil, err
 			}
-			next, e := r.reader.ReadByte()
+			next, e := readByte()
 			if e == io.EOF {
 				f.data = f.data[:len(f.data)-1]
 				fields = append(fields, f)
@@ -123,7 +137,9 @@ func (r *copyRecords) next(n int) ([]copyField, error) {
 			if b == '\r' {
 				next, _ := r.reader.Peek(1)
 				if len(next) > 0 && next[0] == '\n' {
-					_, _ = r.reader.ReadByte()
+					if _, err := readByte(); err != nil {
+						return nil, err
+					}
 					ending = "\r\n"
 				}
 			}
@@ -345,7 +361,7 @@ func (c *copyCommand) encode(values []sql.Value, fields []field) ([]byte, error)
 			continue
 		}
 		if c.format == "csv" {
-			quoted := string(data) == c.null || bytes.IndexAny(data, "\r\n") >= 0 || bytes.IndexByte(data, c.delimiter) >= 0 || bytes.IndexByte(data, c.quote) >= 0 || c.forceQuote[fields[i].name] || c.forceQuote["*"] || bytes.Equal(data, []byte(`\.`))
+			quoted := string(data) == c.null || bytes.ContainsAny(data, "\r\n") || bytes.IndexByte(data, c.delimiter) >= 0 || bytes.IndexByte(data, c.quote) >= 0 || c.forceQuote[fields[i].name] || c.forceQuote["*"] || bytes.Equal(data, []byte(`\.`))
 			if quoted {
 				out = append(out, c.quote)
 			}

@@ -103,8 +103,13 @@ type collationRow struct {
 // inspect the complete old snapshot and validate collisions, so a rejected
 // mode change cannot expose a partly rebuilt catalog or index.
 func (s *Schema) rebuildCollation(mode Collation) error {
+	return s.rebuildCollationWithLimit(mode, 0)
+}
+
+func (s *Schema) rebuildCollationWithLimit(mode Collation, limit int64) error {
 	var rows []collationRow
 	var oldIndexes [][]byte
+	var used int64
 	iter := s.newIterator()
 	for iter.Valid() {
 		if err := s.checkInterrupt(); err != nil {
@@ -113,10 +118,19 @@ func (s *Schema) rebuildCollation(mode Collation) error {
 		}
 		key := iter.Key().UserKey
 		if len(key) > 0 && (key[0] == indexPrefix[0] || len(key) > 1 && key[0] == 3 && key[1] == 2 && s.temporaryKey(key)) {
+			used += int64(len(key)) + 64
 			oldIndexes = append(oldIndexes, copyBytes(key))
 		} else if table, info := s.rowTable(key); info != nil {
 			data := copyBytes(iter.Value())
-			rows = append(rows, collationRow{table, copyBytes(key), data, decodeRow(data, info)})
+			row := decodeRow(data, info)
+			// Reserve space for retained input, replacement keys and uniqueness
+			// validation before an automatic startup upgrade accumulates more rows.
+			used += int64(len(data)+len(key)) + 2*rowMemory(row) + 256
+			rows = append(rows, collationRow{table, copyBytes(key), data, row})
+		}
+		if limit > 0 && used > limit {
+			iter.Close()
+			return fmt.Errorf("collation key upgrade exceeds query memory budget; increase QueryMemoryBytes for an offline upgrade or use matching Unicode tables")
 		}
 		iter.Next()
 	}

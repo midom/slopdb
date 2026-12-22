@@ -2,7 +2,6 @@ package sql
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"math"
 
@@ -14,12 +13,11 @@ const unsignedAutoincPrefix = "\x00__unsigned_autoincrement__"
 func (s *Schema) LastInsertIDUnsigned() uint64 { return s.lastInsertIDUnsigned }
 
 func (s *Schema) loadUnsignedAutoinc() error {
-	data, found, err := s.schemaGet([]byte(unsignedAutoincPrefix))
-	if err != nil || !found {
+	if _, err := s.loadCatalogJSON(unsignedAutoincPrefix, &s.autoincUnsigned); err != nil {
 		return err
 	}
-	if err = json.Unmarshal(data, &s.autoincUnsigned); err != nil {
-		return fmt.Errorf("invalid unsigned auto-increment metadata: %w", err)
+	if s.autoincUnsigned == nil {
+		return fmt.Errorf("invalid null unsigned auto-increment metadata")
 	}
 	return nil
 }

@@ -169,12 +169,42 @@ func (s *diskStore) DeleteRange(min, max uint64) error {
 			return err
 		}
 		if first != 0 && min <= first {
-			hash, err := s.hashAt(max)
+			// A requested pruning endpoint can lie beyond the physical log or
+			// in a gap. Anchor at the last deleted entry, while retaining any
+			// newer anchor already installed by snapshot restoration.
+			it := s.tree.NewIteratorRange(logKey(min), end, true)
+			var cut uint64
+			if it.Valid() {
+				key := it.Key().UserKey
+				if len(key) != 9 || key[0] != 'z' {
+					it.Close()
+					return fmt.Errorf("corrupt Raft log key")
+				}
+				cut = binary.BigEndian.Uint64(key[1:])
+			}
+			err := storage.IteratorError(it)
+			it.Close()
 			if err != nil {
 				return err
 			}
-			value, _ := json.Marshal(hashAnchor{max, hash})
-			batch = append(batch, storage.Mutation{Key: anchorKey, Value: value})
+			value, found, err := s.tree.Get(anchorKey)
+			if err != nil {
+				return err
+			}
+			var anchor hashAnchor
+			if found {
+				if err := json.Unmarshal(value, &anchor); err != nil {
+					return err
+				}
+			}
+			if cut > anchor.Index {
+				hash, err := s.hashAt(cut)
+				if err != nil {
+					return err
+				}
+				value, _ := json.Marshal(hashAnchor{cut, hash})
+				batch = append(batch, storage.Mutation{Key: anchorKey, Value: value})
+			}
 		}
 		batch = append(batch, storage.Mutation{Key: hashKey(min), Value: hashEnd, RangeDelete: true})
 	}

@@ -954,7 +954,6 @@ func mysqlTimestampDiff(unit string, x, y Value) Value {
 		return NewNullValue()
 	}
 	unit = strings.TrimPrefix(unit, "SQL_TSI_")
-	months := int64((b.year-a.year)*12 + b.month - a.month)
 	sign := int64(1)
 	first, second := a, b
 	if b.t.Before(a.t) {
@@ -962,7 +961,7 @@ func mysqlTimestampDiff(unit string, x, y Value) Value {
 		first, second = b, a
 	}
 	if unit == "YEAR" || unit == "QUARTER" || unit == "MONTH" {
-		months = int64((second.year-first.year)*12 + second.month - first.month)
+		months := int64((second.year-first.year)*12 + second.month - first.month)
 		if second.day < first.day || second.day == first.day && (second.t.Hour()*3600000000+second.t.Minute()*60000000+second.t.Second()*1000000+second.t.Nanosecond()/1000) < (first.t.Hour()*3600000000+first.t.Minute()*60000000+first.t.Second()*1000000+first.t.Nanosecond()/1000) {
 			months--
 		}

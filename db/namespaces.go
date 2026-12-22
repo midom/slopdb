@@ -2,8 +2,25 @@ package db
 
 import (
 	"context"
+	"errors"
 	"slopdb/sql"
 )
+
+// NamespaceSettings returns the default SQL session's current namespace and
+// caller-owned resolution path, matching Session.NamespaceSettings.
+func (d *Database) NamespaceSettings(ctx context.Context) (string, []string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := d.defaultGate.LockContext(ctx); err != nil {
+		return "", nil, err
+	}
+	defer d.defaultGate.Unlock()
+	if d.closed.Load() {
+		return "", nil, errors.New("database closed")
+	}
+	return d.schema.CurrentSchema(), d.schema.SessionSearchPath(), nil
+}
 
 // SchemaNames lists all persisted virtual namespaces in this physical database.
 func (d *Database) SchemaNames(ctx context.Context) ([]string, error) {

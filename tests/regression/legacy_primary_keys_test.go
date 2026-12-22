@@ -65,5 +65,5 @@ func TestLegacyPrimaryKeys(testT *testing.T) {
 			d.Close()
 		}
 	}
-	testState.t.Log(fmt.Sprint("PASS legacy primary-key metadata upgrade and invalid legacy NULL rejection"))
+	testState.t.Log("PASS legacy primary-key metadata upgrade and invalid legacy NULL rejection")
 }

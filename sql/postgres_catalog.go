@@ -17,9 +17,7 @@ var postgresCatalogNames = map[string]bool{
 
 func postgresCatalogName(name string) (string, bool) {
 	name = strings.ToLower(name)
-	if strings.HasPrefix(name, "pg_catalog.") {
-		name = strings.TrimPrefix(name, "pg_catalog.")
-	}
+	name = strings.TrimPrefix(name, "pg_catalog.")
 	if postgresCatalogNames[name] {
 		return name, true
 	}

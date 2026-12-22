@@ -202,13 +202,12 @@ func TestBinlogDurableProtocolResumeAndExactRows(t *testing.T) {
 func TestBinlogGTIDFilteringAndLiveWake(t *testing.T) {
 	s := startTestServer(t, "tcp", Config{})
 	pool := s.open(t, "slopdb", "", "slopdb")
-	snapshot, err := s.server.binlogSnapshot(context.Background())
-	if err != nil {
+	if _, err := s.server.binlogSnapshot(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	mustExec(t, pool, "CREATE TABLE changes(id INTEGER PRIMARY KEY)")
 	mustExec(t, pool, "INSERT INTO changes VALUES(1)")
-	snapshot, err = s.server.binlogSnapshot(context.Background())
+	snapshot, err := s.server.binlogSnapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

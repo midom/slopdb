@@ -18,9 +18,10 @@ import (
 	"github.com/pierrec/lz4/v4"
 )
 
+const kTableMagicNumber uint64 = 0xdb4775248b80fb57
+
 const (
-	kTableMagicNumber uint64 = 0xdb4775248b80fb57
-	kNoCompression           = 0
+	kNoCompression = 0
 	// Stable on-disk codec tags; do not renumber.
 	kGzipCompression   = 1
 	kZstdCompression   = 2
@@ -150,6 +151,12 @@ func NewSSTableWriter(path string, opt *Options) (*SSTableWriter, error) {
 }
 
 func (w *SSTableWriter) Add(key InternalKey, value []byte) error {
+	if key.SeqNum > maxSequenceNumber || key.OpType > kTypeRangeDelete {
+		return fmt.Errorf("invalid SSTable internal key")
+	}
+	if len(w.keyHashes) > 0 && key.Compare(w.lastKey) < 0 {
+		return fmt.Errorf("SSTable keys must be added in sorted order")
+	}
 	if len(w.keyHashes) == 0 {
 		w.firstKey = key
 		w.firstKey.UserKey = bytes.Clone(key.UserKey)
@@ -566,17 +573,14 @@ func openSSTable(path string, blocks *blockCache, number uint64) (*SSTableReader
 
 func (r *SSTableReader) Get(key []byte) ([]byte, bool, error) { return r.GetAt(key, ^uint64(0)) }
 func (r *SSTableReader) GetAt(key []byte, snapshot uint64) ([]byte, bool, error) {
-	kv, ok, rd, err := r.lookupAt(key, snapshot)
+	var workspace pointWorkspace
+	defer workspace.releaseBlocks()
+	kv, ok, rd, err := r.pointLookup(key, snapshot, &workspace)
 	if err != nil || !ok || kv.Key.OpType == kTypeDelete || rd > kv.Key.SeqNum {
 		return nil, false, err
 	}
 	return append([]byte{}, kv.Value...), true, nil
 }
-func (r *SSTableReader) lookupAt(key []byte, snapshot uint64) (KeyValue, bool, uint64, error) {
-	var workspace pointWorkspace
-	return r.pointLookup(key, snapshot, &workspace)
-}
-
 func (r *SSTableReader) NewIterator() *SSTableIterator {
 	return r.newIterator(true, true, false)
 }
@@ -664,9 +668,13 @@ func (it *SSTableIterator) update() {
 	if it.blockIter != nil && it.blockIter.Err() != nil {
 		it.err = it.blockIter.Err()
 	}
-	it.valid = it.blockIter != nil && it.blockIter.Valid()
+	it.valid = it.err == nil && it.blockIter != nil && it.blockIter.Valid()
 	if it.valid {
-		it.key = ParseInternalKey(it.blockIter.Key())
+		it.key, it.err = parseSSTableInternalKey(it.blockIter.Key())
+		if it.err != nil {
+			it.valid = false
+			return
+		}
 		it.value = it.blockIter.Value()
 	}
 }
@@ -779,7 +787,7 @@ func (it *SSTableIterator) Value() []byte {
 	return nil
 }
 func (it *SSTableIterator) Prev() {
-	if it.closed {
+	if it.closed || it.err != nil {
 		return
 	}
 	if it.valid {

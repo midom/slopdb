@@ -105,7 +105,10 @@ func New(database *db.Database, config Config) (*Server, error) {
 		if err != nil {
 			return nil, errors.New("could not configure SCRAM authentication")
 		}
-		credentials := credentialClient.GetStoredCredentials(scram.KeyFactors{Salt: string(salt[:]), Iters: 4096})
+		credentials, err := credentialClient.GetStoredCredentialsWithError(scram.KeyFactors{Salt: string(salt[:]), Iters: 4096})
+		if err != nil {
+			return nil, fmt.Errorf("configure SCRAM credentials: %w", err)
+		}
 		auth, err = scram.SHA256.NewServer(func(string) (scram.StoredCredentials, error) { return credentials, nil })
 		if err != nil {
 			return nil, err

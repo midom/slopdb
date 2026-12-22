@@ -15,12 +15,12 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/raft"
 	"slopdb/db"
+	"slopdb/internal/filelock"
 	"slopdb/internal/wire"
 	"slopdb/storage"
 )
@@ -228,7 +228,7 @@ func Open(ctx context.Context, config Config) (node *Node, err error) {
 	if e != nil {
 		return nil, e
 	}
-	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+	if e = filelock.TryExclusive(lock); e != nil {
 		lock.Close()
 		return nil, fmt.Errorf("node directory is locked: %w", e)
 	}

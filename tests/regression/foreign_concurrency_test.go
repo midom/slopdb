@@ -117,5 +117,5 @@ func TestForeignKeyConcurrency(testT *testing.T) {
 	}
 	a.Rollback()
 	b.Rollback()
-	testState.t.Log(fmt.Sprint("PASS 80 concurrent FK races, UNIQUE parent locking, composite queue SKIP LOCKED"))
+	testState.t.Log("PASS 80 concurrent FK races, UNIQUE parent locking, composite queue SKIP LOCKED")
 }

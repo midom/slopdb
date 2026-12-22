@@ -206,7 +206,7 @@ func (c *client) welcome() error {
 			return err
 		}
 	}
-	if err := c.send(&pgproto3.BackendKeyData{ProcessID: c.id, SecretKey: c.secret}); err != nil {
+	if err := c.send(&pgproto3.BackendKeyData{ProcessID: c.id, SecretKey: binary.BigEndian.AppendUint32(nil, c.secret)}); err != nil {
 		return err
 	}
 	return c.ready()

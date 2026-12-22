@@ -1,9 +1,82 @@
 package sql
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 )
+
+func (g *catalogGate) RLockContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !g.pending.Load() {
+		g.readers.Add(1)
+		if !g.pending.Load() {
+			if err := ctx.Err(); err == nil {
+				return nil
+			}
+			g.rUnlock(&g.readers)
+			return ctx.Err()
+		}
+		g.rUnlock(&g.readers)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.init()
+	stop := context.AfterFunc(ctx, func() {
+		g.mu.Lock()
+		g.readChanged.Broadcast()
+		g.mu.Unlock()
+	})
+	defer stop()
+	for g.active || g.writers > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		g.readChanged.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g.readers.Add(1)
+	return nil
+}
+
+func (g *catalogGate) LockContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.init()
+	g.writers++
+	g.pending.Store(true)
+	stop := context.AfterFunc(ctx, func() {
+		g.mu.Lock()
+		g.writeChanged.Broadcast()
+		g.mu.Unlock()
+	})
+	defer stop()
+	for g.active || g.hasReaders() {
+		if ctx.Err() != nil {
+			break
+		}
+		g.writeChanged.Wait()
+	}
+	g.writers--
+	if err := ctx.Err(); err != nil {
+		g.pending.Store(g.active || g.writers > 0)
+		if g.writers > 0 {
+			g.writeChanged.Broadcast()
+		} else if !g.active {
+			g.readChanged.Broadcast()
+		}
+		return err
+	}
+	g.active = true
+	return nil
+}
 
 // catalogGate protects committed catalog/snapshot publication like an RWMutex,
 // but statement readers register on padded counters selected by their stable

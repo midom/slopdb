@@ -155,9 +155,9 @@ func (db *Database) installLocks(schema *sql.Schema) {
 
 func (db *Database) statementCatalogLock(schema *sql.Schema, statement sql.Statement) error {
 	exclusive := false
-	switch statement.(type) {
+	switch typed := statement.(type) {
 	case *sql.NamespaceStmt:
-		operation := statement.(*sql.NamespaceStmt).Operation
+		operation := typed.Operation
 		if operation == "use" || operation == "search_path" {
 			return nil
 		}
@@ -167,7 +167,7 @@ func (db *Database) statementCatalogLock(schema *sql.Schema, statement sql.State
 		*sql.CreateTriggerStmt, *sql.DropTriggerStmt, *sql.VacuumStmt:
 		exclusive = true
 	case *sql.PragmaStmt:
-		pragma := statement.(*sql.PragmaStmt)
+		pragma := typed
 		setting := pragma.Value != nil || len(pragma.Args) > 0
 		if !setting {
 			return nil

@@ -98,7 +98,6 @@ func (d *Database) checkStatementReplication(ctx context.Context, statements []s
 		case *sql.ReplicationPositionStmt, *sql.ReadBarrierStmt:
 		default:
 			allPosition = false
-			break
 		}
 	}
 	if allPosition {

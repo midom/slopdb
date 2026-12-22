@@ -20,8 +20,8 @@ var (
 )
 
 // Session is an independent SQL connection to an open Database. BEGIN, COMMIT,
-// ROLLBACK and savepoints affect only this session. All transactions use READ
-// COMMITTED: each statement sees current committed data and its own writes.
+// ROLLBACK and savepoints affect only this session. Native transactions default
+// to READ COMMITTED; protocol dialects may select a retained transaction snapshot.
 // Calls are safe from multiple goroutines, but callers sharing a session also
 // share its transaction. Use separate sessions for independent transactions.
 // Sessions execute concurrently using MVCC statement snapshots. Writers hold
@@ -48,6 +48,13 @@ func (db *Database) NewSession() (*Session, error) {
 	return db.newSessionContext(context.Background())
 }
 
+// NewSessionContext creates an independent session while honoring cancellation
+// during replication admission and catalog publication waits. Cancellation
+// after this method returns does not close the session.
+func (db *Database) NewSessionContext(ctx context.Context) (*Session, error) {
+	return db.newSessionContext(ctx)
+}
+
 // NewInspectionSession permits protocol login for local state inspection while
 // all data statements retain ordinary replication admission.
 func (db *Database) NewInspectionSession(ctx context.Context) (*Session, error) {
@@ -59,6 +66,9 @@ func (db *Database) newSessionContext(ctx context.Context) (*Session, error) {
 func (db *Database) newSessionContextPolicy(ctx context.Context, inspection bool) (*Session, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if db.replication.Load() != nil {
 		if err := db.execution.RLockContext(ctx); err != nil {
@@ -79,7 +89,12 @@ func (db *Database) newSessionContextPolicy(ctx context.Context, inspection bool
 	// Catalog copying can wait for metadata publication. Keep that work outside
 	// the lifecycle mutex so active queries can register cancellation promptly.
 	closingContext, cancelClosing := context.WithCancel(context.Background())
-	session := &Session{db: db, schema: db.schema.NewSession(), closingContext: closingContext, cancelClosing: cancelClosing}
+	schema, err := db.schema.NewSessionContext(ctx)
+	if err != nil {
+		cancelClosing()
+		return nil, err
+	}
+	session := &Session{db: db, schema: schema, closingContext: closingContext, cancelClosing: cancelClosing}
 	db.installLocks(session.schema)
 	session.executionReader = db.locks.state(session.schema).id
 	db.mu.Lock()
@@ -264,7 +279,7 @@ func (db *Database) BeginContext(ctx context.Context) (*Tx, error) {
 		return nil, err
 	}
 	defer cancel()
-	session, err := db.NewSession()
+	session, err := db.newSessionContext(ctx)
 	if err != nil {
 		return nil, err
 	}

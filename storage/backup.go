@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"slopdb/internal/filelock"
 )
 
 // Backup copies the latest committed key/value state at one pinned MVCC
@@ -126,14 +128,17 @@ func (l *LSMTree) Backup(ctx context.Context, destination string) (err error) {
 		return err
 	}
 	// Serialize cooperating backup callers without exposing an empty destination.
-	// Go's directory rename also rejects an already existing destination.
 	lockPath := destination + ".slopdb-backup-lock"
-	reservation, reserveErr := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	reservation, reserveErr := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if reserveErr != nil {
 		return fmt.Errorf("reserve backup destination: %w", reserveErr)
 	}
-	_ = reservation.Close()
-	defer os.Remove(lockPath)
+	defer reservation.Close()
+	if err := filelock.TryExclusive(reservation); err != nil {
+		return fmt.Errorf("reserve backup destination: %w", err)
+	}
+	// Keep the coordination inode: OS locks survive leftover names after a
+	// crash, while unlinking it could admit a third caller on a different inode.
 	if _, statErr := os.Lstat(destination); statErr == nil {
 		return fmt.Errorf("backup destination already exists: %s", destination)
 	} else if !os.IsNotExist(statErr) {
@@ -169,9 +174,13 @@ func (l *LSMTree) CheckIntegrity(ctx context.Context) (report IntegrityReport, e
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
 	type table struct {
-		name   string
-		reader *SSTableReader
+		name     string
+		reader   *SSTableReader
+		metadata FileMetaData
 	}
 	var tables []table
 	defer func() {
@@ -192,8 +201,9 @@ func (l *LSMTree) CheckIntegrity(ctx context.Context) (report IntegrityReport, e
 		return report, fmt.Errorf("OPTIONS: missing page configuration")
 	}
 	manifest, readErr := os.ReadFile(filepath.Join(l.dir, "MANIFEST"))
+	var manifestLevels [maxLevels][]*FileMetaData
 	if readErr == nil {
-		_, readErr = decodeManifest(manifest)
+		manifestLevels, readErr = decodeManifest(manifest)
 	}
 	if readErr != nil && !os.IsNotExist(readErr) {
 		l.mu.Unlock()
@@ -207,7 +217,7 @@ func (l *LSMTree) CheckIntegrity(ctx context.Context) (report IntegrityReport, e
 		l.mu.Unlock()
 		return report, fmt.Errorf("MANIFEST: missing with %d live SSTables", fileCount)
 	}
-	if readErr == nil && !bytes.Equal(manifest, encodeManifest(l.levels)) {
+	if readErr == nil && !bytes.Equal(encodeManifest(manifestLevels), encodeManifest(l.levels)) {
 		l.mu.Unlock()
 		return report, fmt.Errorf("MANIFEST: live file metadata mismatch")
 	}
@@ -223,7 +233,7 @@ func (l *LSMTree) CheckIntegrity(ctx context.Context) (report IntegrityReport, e
 				l.mu.Unlock()
 				return report, fmt.Errorf("SSTable %s: %w", name, openErr)
 			}
-			tables = append(tables, table{name, reader})
+			tables = append(tables, table{name: name, reader: reader, metadata: *file})
 			if reader.fileSize != file.FileSize {
 				l.mu.Unlock()
 				return report, fmt.Errorf("SSTable %s: size mismatch", name)
@@ -236,20 +246,28 @@ func (l *LSMTree) CheckIntegrity(ctx context.Context) (report IntegrityReport, e
 		it := t.reader.newIterator(true, false, false)
 		defer it.Close()
 		var previous InternalKey
+		var first InternalKey
+		var maxSeq uint64
 		havePrevious := false
 		for it.Valid() {
 			if err = ctx.Err(); err != nil {
 				return report, err
 			}
 			key := it.Key()
-			if len(key.UserKey) == 0 {
-				return report, fmt.Errorf("SSTable %s: empty internal key", t.name)
+			if key.OpType > kTypeRangeDelete {
+				return report, fmt.Errorf("SSTable %s: invalid internal key operation", t.name)
 			}
 			if havePrevious && previous.Compare(key) >= 0 {
 				return report, fmt.Errorf("SSTable %s: internal keys out of order", t.name)
 			}
 			previous = InternalKey{UserKey: append([]byte{}, key.UserKey...), SeqNum: key.SeqNum, OpType: key.OpType}
+			if !havePrevious {
+				first = previous
+			}
 			havePrevious = true
+			if key.SeqNum > maxSeq {
+				maxSeq = key.SeqNum
+			}
 			if !NewBloomFilter(l.opt.BloomBitsKey).MayContain(t.reader.filterData, key.UserKey) {
 				return report, fmt.Errorf("SSTable %s: bloom filter false negative for key %q", t.name, key.UserKey)
 			}
@@ -258,6 +276,12 @@ func (l *LSMTree) CheckIntegrity(ctx context.Context) (report IntegrityReport, e
 		}
 		if err = it.Err(); err != nil {
 			return report, fmt.Errorf("SSTable %s: %w", t.name, err)
+		}
+		if first.Compare(t.metadata.Smallest) != 0 || previous.Compare(t.metadata.Largest) != 0 || first.Compare(t.reader.meta.Smallest) != 0 || previous.Compare(t.reader.meta.Largest) != 0 {
+			return report, fmt.Errorf("SSTable %s: key bounds mismatch", t.name)
+		}
+		if t.reader.sequenceBoundsKnown && maxSeq != t.reader.maxSeq {
+			return report, fmt.Errorf("SSTable %s: maximum sequence mismatch", t.name)
 		}
 	}
 	return report, nil

@@ -263,8 +263,9 @@ func (s *Schema) preserveWindowAggregates(e Expression, group []map[string]Value
 }
 
 type windowRow struct {
-	row  map[string]Value
-	keys []Value
+	row      map[string]Value
+	keys     []Value
+	argument *Value
 }
 
 func (s *Schema) windowCompare(a, b Value, o OrderByClause) int {
@@ -332,8 +333,16 @@ func (s *Schema) processWindows(q *SelectStmt, rows []map[string]Value, cols []s
 		if err := s.checkInterrupt(); err != nil {
 			return err
 		}
-		if err := s.evaluateWindow(f, rows); err != nil {
+		if err := s.evaluateWindow(f, rows, used); err != nil {
 			return err
+		}
+		// Results of earlier calls remain in every input row while later
+		// windows execute. Include their payloads in the next working budget.
+		for _, row := range rows {
+			used += windowValueBytes(row[windowSlot(f)])
+			if used > s.memoryBudget() {
+				return fmt.Errorf("query memory budget exceeded by window results")
+			}
 		}
 	}
 	for _, row := range rows {
@@ -358,7 +367,7 @@ func (s *Schema) processWindows(q *SelectStmt, rows []map[string]Value, cols []s
 	}
 	return nil
 }
-func (s *Schema) evaluateWindow(f *FuncCallExpr, rows []map[string]Value) error {
+func (s *Schema) evaluateWindow(f *FuncCallExpr, rows []map[string]Value, inputBytes int64) error {
 	w := f.Window
 	if w.Frame != nil {
 		for _, b := range []WindowBound{w.Frame.Start, w.Frame.End} {
@@ -382,7 +391,18 @@ func (s *Schema) evaluateWindow(f *FuncCallExpr, rows []map[string]Value) error 
 	}
 	partitions := map[string][]windowRow{}
 	var order []string
-	for _, row := range rows {
+	var arguments []Value
+	argumentBytes := inputBytes
+	switch f.Name {
+	case "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE":
+		// Charge a conservative fixed slot plus each value's variable data.
+		argumentBytes += int64(len(rows)) * 256
+		if argumentBytes > s.memoryBudget() {
+			return fmt.Errorf("query memory budget exceeded by window arguments")
+		}
+		arguments = make([]Value, len(rows))
+	}
+	for input, row := range rows {
 		if err := s.checkInterrupt(); err != nil {
 			return err
 		}
@@ -396,18 +416,42 @@ func (s *Schema) evaluateWindow(f *FuncCallExpr, rows []map[string]Value) error 
 		}
 		k := string(key)
 		if _, ok := partitions[k]; !ok {
+			argumentBytes += int64(len(k)) + 64
+			if argumentBytes > s.memoryBudget() {
+				return fmt.Errorf("query memory budget exceeded by window partitions")
+			}
 			order = append(order, k)
 		}
 		r := windowRow{row: row}
+		if arguments != nil {
+			// Navigation selects a value already evaluated for its input row.
+			// Reevaluating the target changes volatile expressions and skips
+			// arguments of rows that no output happens to select.
+			v, err := s.evalExpr(f.Args[0], row)
+			if err != nil {
+				return err
+			}
+			argumentBytes += windowValueBytes(v)
+			if argumentBytes > s.memoryBudget() {
+				return fmt.Errorf("query memory budget exceeded by window arguments")
+			}
+			arguments[input] = v
+			r.argument = &arguments[input]
+		}
 		for _, o := range w.OrderBy {
 			v, err := s.evalExpr(o.Expr, row)
 			if err != nil {
 				return err
 			}
+			argumentBytes += 256 + windowValueBytes(v)
+			if argumentBytes > s.memoryBudget() {
+				return fmt.Errorf("query memory budget exceeded by window order keys")
+			}
 			r.keys = append(r.keys, v)
 		}
 		partitions[k] = append(partitions[k], r)
 	}
+	var resultBytes int64
 	for _, k := range order {
 		part := partitions[k]
 		sortChecks := 0
@@ -450,9 +494,13 @@ func (s *Schema) evaluateWindow(f *FuncCallExpr, rows []map[string]Value) error 
 			}
 			start = end
 		}
-		aggregate, err := s.newWindowAggregate(f, part)
+		aggregate, err := s.newWindowAggregate(f, part, argumentBytes+resultBytes)
 		if err != nil {
 			return err
+		}
+		var aggregateBytes int64
+		if aggregate != nil {
+			aggregateBytes = aggregate.memoryBytes
 		}
 		for i, r := range part {
 			if err := s.checkInterrupt(); err != nil {
@@ -477,7 +525,7 @@ func (s *Schema) evaluateWindow(f *FuncCallExpr, rows []map[string]Value) error 
 				}
 				target := windowShift(int64(i), off, f.Name == "LEAD", int64(len(part)))
 				if target >= 0 && target < int64(len(part)) {
-					v, err = s.evalExpr(f.Args[0], part[int(target)].row)
+					v = *part[int(target)].argument
 				} else if len(f.Args) > 2 {
 					v, err = s.evalExpr(f.Args[2], r.row)
 				}
@@ -503,7 +551,7 @@ func (s *Schema) evaluateWindow(f *FuncCallExpr, rows []map[string]Value) error 
 						target = windowShift(int64(lo), n-1, true, int64(len(part)))
 					}
 					if target >= int64(lo) && target < int64(hi) {
-						v, err = s.evalExpr(f.Args[0], part[int(target)].row)
+						v = *part[int(target)].argument
 					}
 				default:
 					v, err = aggregate.frame(lo, hi)
@@ -511,6 +559,10 @@ func (s *Schema) evaluateWindow(f *FuncCallExpr, rows []map[string]Value) error 
 				if err != nil {
 					return err
 				}
+			}
+			resultBytes += windowValueBytes(v)
+			if argumentBytes+aggregateBytes+resultBytes > s.memoryBudget() {
+				return fmt.Errorf("query memory budget exceeded by window results")
 			}
 			r.row[windowSlot(f)] = v
 		}
@@ -664,6 +716,10 @@ func (s *Schema) streamOrderedSelectIfNoWindows(q *SelectStmt, info *TableInfo, 
 }
 
 func windowRat(v Value) *big.Rat { return valueRational(v) }
+
+func windowValueBytes(v Value) int64 {
+	return int64(len(v.Text)) + int64(len(v.Blob)) + int64(len(v.NumericText)) + int64(len(v.NumericExact)) + int64(len(v.PGType)) + int64(len(v.Collation))
+}
 
 func windowVolatile(f *FuncCallExpr) bool {
 	volatile := false

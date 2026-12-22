@@ -14,11 +14,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
-	"syscall"
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/raft"
 	"slopdb/db"
+	"slopdb/internal/filelock"
 	"slopdb/storage"
 )
 
@@ -142,7 +142,7 @@ func RecoverStable(ctx context.Context, config RecoveryConfig) (result RecoveryR
 		if e != nil {
 			return result, e
 		}
-		if e = syscall.Flock(int(source.lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+		if e = filelock.TryExclusive(source.lock); e != nil {
 			return result, fmt.Errorf("recovery source is in use: %s: %w", directory, e)
 		}
 		value, e := os.ReadFile(filepath.Join(directory, "node.json"))
@@ -308,7 +308,7 @@ func RecoverStable(ctx context.Context, config RecoveryConfig) (result RecoveryR
 	defer reservation.Close()
 	// Leave the coordination file in place: unlinking a flock file can let a
 	// third invocation acquire a different inode while another still holds it.
-	if e = syscall.Flock(int(reservation.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+	if e = filelock.TryExclusive(reservation); e != nil {
 		return result, fmt.Errorf("recovery destination is in use: %w", e)
 	}
 	if _, e = os.Lstat(destination); e == nil {

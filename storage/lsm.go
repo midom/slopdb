@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,10 +16,15 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
+
+	"slopdb/internal/filelock"
 )
 
 const maxLevels = 7
+const maxSequenceNumber = (uint64(1) << 56) - 1
+
+var ErrSequenceExhausted = errors.New("storage sequence numbers exhausted")
+var ErrFileNumbersExhausted = errors.New("storage file numbers exhausted")
 
 type LSMTree struct {
 	changeLogEnabled      atomic.Bool
@@ -223,6 +229,9 @@ func NewLSMTree(dir string, opt *Options) (*LSMTree, error) {
 		if strings.HasPrefix(entry.Name(), "WAL-") {
 			num, _ = strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(entry.Name(), "WAL-"), ".log"), 10, 64)
 		}
+		if num == math.MaxUint64 {
+			return fail(ErrFileNumbersExhausted)
+		}
 		if num >= lsm.fileNum {
 			lsm.fileNum = num + 1
 		}
@@ -232,6 +241,9 @@ func NewLSMTree(dir string, opt *Options) (*LSMTree, error) {
 			reader, err := lsm.tableCache.get(f.Number)
 			if err != nil {
 				return fail(err)
+			}
+			if reader.fileSize != f.FileSize || reader.meta.Smallest.Compare(f.Smallest) != 0 || reader.meta.Largest.Compare(f.Largest) != 0 {
+				return fail(fmt.Errorf("SSTable %d metadata differs from MANIFEST", f.Number))
 			}
 			if reader.maxSeq > lsm.seqNum {
 				lsm.seqNum = reader.maxSeq
@@ -298,7 +310,7 @@ func acquireLock(lockPath string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := filelock.TryExclusive(f); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("database is locked: %w", err)
 	}
@@ -438,6 +450,9 @@ func (l *LSMTree) writeMutationsLocalMode(batch []Mutation, syncWAL, rangeDelete
 	if changePublished {
 		install = nil
 	}
+	if base > maxSequenceNumber || uint64(len(batch)) > maxSequenceNumber-base {
+		return ErrSequenceExhausted
+	}
 	typ := func(w Mutation) uint8 {
 		if rangeDelete || w.RangeDelete {
 			return kTypeRangeDelete
@@ -547,6 +562,9 @@ func (l *LSMTree) appendWALRecord(opType uint8, key, value []byte, seq uint64) e
 func (l *LSMTree) ensureWAL() error {
 	if l.wal != nil {
 		return nil
+	}
+	if l.fileNum == 0 || l.fileNum == math.MaxUint64 {
+		return ErrFileNumbersExhausted
 	}
 	l.walFileNum = l.fileNum
 	l.fileNum++
@@ -1079,6 +1097,9 @@ func (l *LSMTree) installCompactionToLevelLocked(inputs, output []*FileMetaData,
 }
 
 func (l *LSMTree) writeTableLocked(kvs []KeyValue, level int) (*FileMetaData, error) {
+	if l.fileNum == 0 || l.fileNum == math.MaxUint64 {
+		return nil, ErrFileNumbersExhausted
+	}
 	options := *l.opt
 	options.PageSize = 0
 	options.BlockSize = int(l.PageSize())
@@ -1259,7 +1280,7 @@ func (l *LSMTree) replayOneWAL(dir, filename string) (uint64, error) {
 		// Validate the whole batch before applying any of it.
 		for _, entry := range records {
 			typ, key, _, seq := DecodeWALRecord(entry)
-			if key == nil || seq == 0 || typ > kTypeRangeDelete {
+			if key == nil || seq == 0 || seq > maxSequenceNumber || typ > kTypeRangeDelete {
 				return maxSeq, fmt.Errorf("invalid WAL record")
 			}
 		}

@@ -3,13 +3,15 @@ package storage
 import (
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
+	"math"
 	"os"
 	"path/filepath"
 )
 
 const (
 	manifestMagic   uint32 = 0x4D414E49 // "MANI"
-	manifestVersion uint32 = 1
+	manifestVersion uint32 = 2
 )
 
 type manifestRecord struct {
@@ -48,7 +50,7 @@ func encodeManifest(levels [maxLevels][]*FileMetaData) []byte {
 			buf = append(buf, encodeBytesBuf(eMax)...)
 		}
 	}
-	return buf
+	return binary.LittleEndian.AppendUint32(buf, crc32.ChecksumIEEE(buf))
 }
 
 func decodeManifest(data []byte) ([maxLevels][]*FileMetaData, error) {
@@ -60,8 +62,14 @@ func decodeManifest(data []byte) ([maxLevels][]*FileMetaData, error) {
 	magic := binary.LittleEndian.Uint32(data[0:4])
 	version := binary.LittleEndian.Uint32(data[4:8])
 	nl := binary.LittleEndian.Uint32(data[8:12])
-	if magic != manifestMagic || version != manifestVersion || nl != maxLevels {
+	if magic != manifestMagic || (version != 1 && version != manifestVersion) || nl != maxLevels {
 		return levels, fmt.Errorf("bad manifest magic")
+	}
+	if version == manifestVersion {
+		if len(data) < 16 || crc32.ChecksumIEEE(data[:len(data)-4]) != binary.LittleEndian.Uint32(data[len(data)-4:]) {
+			return levels, fmt.Errorf("manifest CRC mismatch")
+		}
+		data = data[:len(data)-4]
 	}
 
 	maxLvl := int(nl)
@@ -70,12 +78,16 @@ func decodeManifest(data []byte) ([maxLevels][]*FileMetaData, error) {
 	}
 
 	offset := 12
+	seen := make(map[uint64]bool)
 	for level := 0; level < maxLvl; level++ {
 		if offset+4 > len(data) {
 			return levels, fmt.Errorf("truncated manifest")
 		}
 		count := binary.LittleEndian.Uint32(data[offset:])
 		offset += 4
+		if uint64(count) > uint64(len(data)-offset)/34 {
+			return levels, fmt.Errorf("invalid manifest file count")
+		}
 
 		for i := uint32(0); i < count; i++ {
 			if offset+16 > len(data) {
@@ -85,15 +97,19 @@ func decodeManifest(data []byte) ([maxLevels][]*FileMetaData, error) {
 			number := binary.LittleEndian.Uint64(data[offset:])
 			size := binary.LittleEndian.Uint64(data[offset+8:])
 			offset += 16
+			if number == 0 || number == math.MaxUint64 || size == 0 || seen[number] {
+				return levels, fmt.Errorf("invalid or duplicate manifest file %d", number)
+			}
+			seen[number] = true
 
 			eMin, nMin := decodeBytes(data[offset:])
-			if nMin <= 0 || offset+nMin > len(data) {
+			if nMin <= 0 || len(eMin) < 8 || offset+nMin > len(data) {
 				return levels, fmt.Errorf("invalid manifest key")
 			}
 			offset += nMin
 
 			eMax, nMax := decodeBytes(data[offset:])
-			if nMax <= 0 || offset+nMax > len(data) {
+			if nMax <= 0 || len(eMax) < 8 || offset+nMax > len(data) {
 				return levels, fmt.Errorf("invalid manifest key")
 			}
 			offset += nMax
@@ -104,8 +120,14 @@ func decodeManifest(data []byte) ([maxLevels][]*FileMetaData, error) {
 				Smallest: ParseInternalKey(eMin),
 				Largest:  ParseInternalKey(eMax),
 			}
+			if f.Smallest.OpType > kTypeRangeDelete || f.Largest.OpType > kTypeRangeDelete || f.Smallest.Compare(f.Largest) > 0 {
+				return levels, fmt.Errorf("invalid manifest key bounds for file %d", number)
+			}
 			levels[level] = append(levels[level], f)
 		}
+	}
+	if offset != len(data) {
+		return levels, fmt.Errorf("trailing manifest bytes")
 	}
 	return levels, nil
 }

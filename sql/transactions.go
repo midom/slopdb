@@ -2,6 +2,7 @@ package sql
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -19,13 +20,27 @@ var ErrConflict = errors.New("transaction conflict; retry transaction")
 // Each session serializes its own calls; statements in different sessions may
 // execute concurrently over immutable catalog and MVCC statement snapshots.
 func (s *Schema) NewSession() *Schema {
+	child, _ := s.NewSessionContext(context.Background())
+	return child
+}
+
+// NewSessionContext copies the catalog while honoring cancellation during
+// publication waits. The returned session retains no dependency on ctx.
+func (s *Schema) NewSessionContext(ctx context.Context) (*Schema, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if s.parent != nil {
 		s = s.parent
 	}
-	s.commitMu.RLock()
+	if err := s.commitMu.RLockContext(ctx); err != nil {
+		return nil, err
+	}
 	if s.rowIDReservations == nil || !s.catalogShared {
 		s.commitMu.RUnlock()
-		s.commitMu.Lock()
+		if err := s.commitMu.LockContext(ctx); err != nil {
+			return nil, err
+		}
 		if s.rowIDReservations == nil {
 			s.rowIDMu.Lock()
 			s.rowIDReservations = maps.Clone(s.rowIDCount)
@@ -33,7 +48,9 @@ func (s *Schema) NewSession() *Schema {
 		}
 		s.catalogShared = true
 		s.commitMu.Unlock()
-		s.commitMu.RLock()
+		if err := s.commitMu.RLockContext(ctx); err != nil {
+			return nil, err
+		}
 	}
 	defer s.commitMu.RUnlock()
 	// Catalog snapshots are immutable; only reader-ID assignment mutates
@@ -47,7 +64,7 @@ func (s *Schema) NewSession() *Schema {
 	child.isolation = s.isolation
 	child.restoreState(s.captureState())
 	child.rowIDCount = make(map[string]int64)
-	return child
+	return child, nil
 }
 
 func (s *Schema) InTransaction() bool { return s.inTx }

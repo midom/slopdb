@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+
+	"slopdb/internal/wire"
 )
 
 const maxFrame = 1<<24 - 1
@@ -125,17 +127,7 @@ func (w *packetWriter) write(data []byte) error {
 	}
 }
 func writeAll(w io.Writer, b []byte) error {
-	for len(b) > 0 {
-		n, err := w.Write(b)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-		b = b[n:]
-	}
-	return nil
+	return wire.WriteAll(w, b)
 }
 func append16(b []byte, n uint16) []byte { return binary.LittleEndian.AppendUint16(b, n) }
 func append32(b []byte, n uint32) []byte { return binary.LittleEndian.AppendUint32(b, n) }

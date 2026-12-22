@@ -45,11 +45,21 @@ func groupCommitRun(testState *regressionEnv, noWAL, noSync bool) {
 			snapshot := l.Snapshot()
 			for w := 0; w < 8; w++ {
 				a, pa, e := l.GetAt([]byte(fmt.Sprintf("%d:a", w)), snapshot)
-				groupCommitMust(testState, e)
+				if e != nil {
+					l.ReleaseSnapshot(snapshot)
+					testState.t.Error(e)
+					return
+				}
 				b, pb, e := l.GetAt([]byte(fmt.Sprintf("%d:b", w)), snapshot)
-				groupCommitMust(testState, e)
+				if e != nil {
+					l.ReleaseSnapshot(snapshot)
+					testState.t.Error(e)
+					return
+				}
 				if pa != pb || !bytes.Equal(a, b) {
-					testState.t.Fatalf("%v", "torn group/batch view")
+					l.ReleaseSnapshot(snapshot)
+					testState.t.Error("torn group/batch view")
+					return
 				}
 			}
 			l.ReleaseSnapshot(snapshot)

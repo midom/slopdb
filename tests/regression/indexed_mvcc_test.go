@@ -197,5 +197,5 @@ func TestIndexedMVCC(testT *testing.T) {
 	_, e = d.Exec("INSERT INTO u VALUES(100,99)")
 	indexedMVCCAssert(testState, e != nil, "unique persistence")
 	indexedMVCCMust(testState, d.Close())
-	testState.t.Log(fmt.Sprint("PASS 4,000 concurrent indexed updates and explicit transactions, snapshot consistency, 4,000 reserved IDs, unique contention, READ COMMITTED, waiter cancellation, index persistence"))
+	testState.t.Log("PASS 4,000 concurrent indexed updates and explicit transactions, snapshot consistency, 4,000 reserved IDs, unique contention, READ COMMITTED, waiter cancellation, index persistence")
 }

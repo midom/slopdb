@@ -69,7 +69,7 @@ func (s *Session) QueryContext(ctx context.Context, query string) (*Rows, error)
 // own statement until Rows.Close and must not modify it during execution.
 // Admission, snapshots, catalog resolution and cancellation match QueryContext.
 func (s *Session) QueryParsedContext(ctx context.Context, query string, statement sql.Statement) (*Rows, error) {
-	if statement == nil {
+	if statement == nil || reflect.ValueOf(statement).Kind() == reflect.Ptr && reflect.ValueOf(statement).IsNil() {
 		return nil, errors.New("nil parsed statement")
 	}
 	input := parsedRead{statement: statement}

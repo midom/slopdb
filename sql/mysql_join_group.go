@@ -5,6 +5,19 @@ import (
 	"strings"
 )
 
+func qualifyJoinGroupColumns(columns []ColumnDef, table, alias string) []ColumnDef {
+	if alias == "" {
+		alias = table
+	}
+	result := append([]ColumnDef(nil), columns...)
+	for i := range result {
+		if !strings.Contains(result[i].Name, ".") && alias != "" {
+			result[i].Name = alias + "." + result[i].Name
+		}
+	}
+	return result
+}
+
 // A grouped joined table is materialized as one join input. Its inner joins
 // must complete before an outer LEFT JOIN decides whether to extend with NULL.
 // Keep qualified names rather than turning it into a derived SELECT *, which
@@ -30,15 +43,7 @@ func (s *Schema) joinGroupColumns(stmt *SelectStmt) ([]ColumnDef, error) {
 		} else {
 			return fmt.Errorf("table %q does not exist", table)
 		}
-		if alias == "" {
-			alias = table
-		}
-		for _, col := range defs {
-			if !strings.Contains(col.Name, ".") && alias != "" {
-				col.Name = alias + "." + col.Name
-			}
-			result = append(result, col)
-		}
+		result = append(result, qualifyJoinGroupColumns(defs, table, alias)...)
 		return nil
 	}
 	var sub *SelectStmt

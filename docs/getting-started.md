@@ -1,6 +1,7 @@
 # Getting started with SlopDB
 
-Build from the repository root with Go 1.22.2 or newer, then open a database:
+Build from the repository root with Go 1.26.10 or newer (recommended toolchain:
+Go 1.27.3), then open a database:
 
 ```sh
 go build -o slopdb .
@@ -42,8 +43,10 @@ backups and routine maintenance.
 
 The `db` package provides `Open`, `Exec`, `Query`, `Prepare`, independent
 `Session` handles and `Tx` transactions. Context-aware methods support deadlines
-and cancellation. Close streaming results when finished and check database
-close errors.
+and cancellation. `Database.NewSessionContext(ctx)` also honors cancellation
+while waiting for catalog publication or replication admission; the returned
+session lives until explicitly closed. Close streaming results when finished
+and check database close errors.
 
 See [prepared statements](prepared-statements.md) for parameter binding and
 transaction examples, and [application operations](application-operations.md)

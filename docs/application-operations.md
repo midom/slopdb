@@ -111,6 +111,12 @@ leave a complete backup at the destination; inspect that path before retrying.
 
 CLI: `.backup DIRECTORY`.
 
+Backup publication uses an OS lock on `DIRECTORY.slopdb-backup-lock`. This
+coordination file remains beside the destination; its presence alone does not
+mean a backup is active. Closing the handle or process releases the lock, so an
+abandoned filename does not block retries. Keep the file in place while backup
+calls may be running so they coordinate through the same file.
+
 ## Read-only integrity checking
 
 `Database.CheckIntegrityContext(ctx)` (or `CheckIntegrity`) reports checked rows,

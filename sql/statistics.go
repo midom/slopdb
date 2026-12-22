@@ -5,6 +5,7 @@ package sql
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -38,15 +39,27 @@ type distributionMetadata struct {
 	Tables  map[string]*tableStatistics `json:"tables"`
 }
 
-func (s *Schema) loadDistributions() {
-	data, ok, err := s.schemaGet([]byte(distributionPrefix))
-	if err != nil || !ok {
-		return
-	}
+func (s *Schema) loadDistributions() error {
 	var meta distributionMetadata
-	if json.Unmarshal(data, &meta) == nil && meta.Version == 1 && meta.Tables != nil {
-		s.distributions = meta.Tables
+	found, err := s.loadCatalogJSON(distributionPrefix, &meta)
+	if err != nil || !found {
+		return err
 	}
+	if meta.Version != 1 || meta.Tables == nil {
+		return fmt.Errorf("invalid distribution statistics metadata")
+	}
+	for name, table := range meta.Tables {
+		if table == nil || table.Rows < 0 {
+			return fmt.Errorf("invalid distribution statistics for %s", name)
+		}
+		for column, stats := range table.Columns {
+			if stats == nil {
+				return fmt.Errorf("invalid distribution statistics for %s.%s", name, column)
+			}
+		}
+	}
+	s.distributions = meta.Tables
+	return nil
 }
 
 func (s *Schema) saveDistributions() error {

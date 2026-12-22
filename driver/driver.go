@@ -74,7 +74,7 @@ func (c *Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 			return nil, e
 		}
 	}
-	session, e := database.NewSession()
+	session, e := database.NewSessionContext(ctx)
 	if e != nil {
 		if release != nil {
 			_ = release()

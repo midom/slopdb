@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/jackc/pgx/v5/pgproto3"
+	"slopdb/internal/wire"
 )
 
 var errMalformed = errors.New("malformed PostgreSQL message")
@@ -25,17 +26,7 @@ func readBody(r io.Reader, limit int) ([]byte, error) {
 	return body, err
 }
 func writeAll(w io.Writer, data []byte) error {
-	for len(data) > 0 {
-		n, err := w.Write(data)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-		data = data[n:]
-	}
-	return nil
+	return wire.WriteAll(w, data)
 }
 func (c *client) send(m pgproto3.BackendMessage) error {
 	b, err := m.Encode(nil)

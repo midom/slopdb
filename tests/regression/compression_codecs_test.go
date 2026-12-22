@@ -215,7 +215,7 @@ func compressionCodecsTables(testState *regressionEnv) string {
 		}
 		compressionCodecsMust(testState, r.Close())
 	}
-	testState.t.Log(fmt.Sprint("PASS none, gzip, zstd, snappy and lz4 SSTables, raw fallback, large rows, iterators, concurrent decode, standalone zstd frames"))
+	testState.t.Log("PASS none, gzip, zstd, snappy and lz4 SSTables, raw fallback, large rows, iterators, concurrent decode, standalone zstd frames")
 	return zstdPath
 }
 
@@ -272,7 +272,7 @@ func compressionCodecsCorrupt(testState *regressionEnv, path string) {
 	compressionCodecsCheck(testState, err != nil, "invalid LSM codec accepted")
 	_, err = os.Stat(dir)
 	compressionCodecsCheck(testState, os.IsNotExist(err), "invalid codec creates database")
-	testState.t.Log(fmt.Sprint("PASS corruption errors, checksum verification, codec validation before file creation"))
+	testState.t.Log("PASS corruption errors, checksum verification, codec validation before file creation")
 }
 
 func compressionCodecsMixed(testState *regressionEnv) {
@@ -335,7 +335,7 @@ func compressionCodecsMixed(testState *regressionEnv) {
 	compressionCodecsMust(testState, err)
 	verify(false, ^uint64(0))
 	compressionCodecsMust(testState, l.Close())
-	testState.t.Log(fmt.Sprint("PASS mixed codec databases, codec switching, zstd compaction, MVCC snapshots/range deletes, cache eviction and reopen with compression disabled"))
+	testState.t.Log("PASS mixed codec databases, codec switching, zstd compaction, MVCC snapshots/range deletes, cache eviction and reopen with compression disabled")
 }
 
 func compressionCodecsCli(testState *regressionEnv) {
@@ -380,7 +380,7 @@ func compressionCodecsCli(testState *regressionEnv) {
 	compressionCodecsCheck(testState, err != nil && strings.Contains(string(out), "invalid compression type"), "CLI accepted invalid codec")
 	_, err = os.Stat(dir)
 	compressionCodecsCheck(testState, os.IsNotExist(err), "invalid CLI creates database")
-	testState.t.Log(fmt.Sprint("PASS CLI compression options, .open preservation, automatic decoding on default reopen, invalid options"))
+	testState.t.Log("PASS CLI compression options, .open preservation, automatic decoding on default reopen, invalid options")
 }
 
 func compressionCodecsCodecCorrupt(testState *regressionEnv) {
@@ -427,7 +427,7 @@ func compressionCodecsCodecCorrupt(testState *regressionEnv) {
 			}
 		}
 	}
-	testState.t.Log(fmt.Sprint("PASS malformed Snappy/LZ4 frames and CRC errors"))
+	testState.t.Log("PASS malformed Snappy/LZ4 frames and CRC errors")
 }
 func TestCompressionCodecs(testT *testing.T) {
 	testState := newRegressionEnv(testT)

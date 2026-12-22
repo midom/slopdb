@@ -140,11 +140,15 @@ func (r *BlockReader) reset(data []byte) {
 		return
 	}
 	restartOffset := len(data) - 4 - numRestarts*4
+	if numRestarts == 0 && restartOffset != 0 {
+		r.err = fmt.Errorf("nonempty block has no restart entry")
+		return
+	}
 	restarts := data[restartOffset : len(data)-4]
 	var previous uint32
 	for i := 0; i < numRestarts; i++ {
 		offset := binary.LittleEndian.Uint32(restarts[i*4:])
-		if int(offset) >= restartOffset || (i > 0 && offset <= previous) {
+		if int(offset) >= restartOffset || (i == 0 && offset != 0) || (i > 0 && offset <= previous) {
 			r.err = fmt.Errorf("invalid restart array")
 			return
 		}

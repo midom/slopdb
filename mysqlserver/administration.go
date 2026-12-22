@@ -251,7 +251,6 @@ func (c *client) grantCommand(kind string, tokens []sql.Token) (*db.ExecResult, 
 			return nil, true, fmt.Errorf("unsupported grant clause")
 		}
 		grantOption = true
-		i += 3
 	}
 	for _, priv := range privs {
 		if !c.hasPrivilege(scope, priv, true) {

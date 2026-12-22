@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/hashicorp/raft"
+	"slopdb/internal/wire"
 	"slopdb/storage"
 )
 
@@ -116,8 +117,7 @@ func (s *stateSnapshot) write(dst io.Writer) error {
 	if err = w.Flush(); err != nil {
 		return err
 	}
-	_, err = dst.Write(hash.Sum(nil))
-	return err
+	return wire.WriteAll(dst, hash.Sum(nil))
 }
 func writeFrame(w io.Writer, k, v []byte) error {
 	if len(k)+len(v) > maxRecord {
@@ -126,14 +126,12 @@ func writeFrame(w io.Writer, k, v []byte) error {
 	var b [12]byte
 	binary.BigEndian.PutUint32(b[:4], uint32(len(k)))
 	binary.BigEndian.PutUint64(b[4:], uint64(len(v)))
-	if _, e := w.Write(b[:]); e != nil {
-		return e
+	for _, part := range [][]byte{b[:], k, v} {
+		if err := wire.WriteAll(w, part); err != nil {
+			return err
+		}
 	}
-	if _, e := w.Write(k); e != nil {
-		return e
-	}
-	_, e := w.Write(v)
-	return e
+	return nil
 }
 func readFrame(r io.Reader) ([]byte, []byte, error) {
 	var b [12]byte

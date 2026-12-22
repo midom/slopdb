@@ -136,5 +136,5 @@ func TestConcurrentExecution(testT *testing.T) {
 	concurrentExecutionMust(testState, e)
 	concurrentExecutionCheck(testState, r.Rows[0]["n"].Int == 8004, "persistence sum")
 	concurrentExecutionMust(testState, d.Close())
-	testState.t.Log(fmt.Sprint("PASS 8,000 overlapping updates, SET ordering, transaction lock handoff, cancellation, zero timeout, index/trigger/CHECK fallback, and persistence"))
+	testState.t.Log("PASS 8,000 overlapping updates, SET ordering, transaction lock handoff, cancellation, zero timeout, index/trigger/CHECK fallback, and persistence")
 }

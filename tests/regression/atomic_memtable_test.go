@@ -25,11 +25,12 @@ func TestAtomicMemtable(testT *testing.T) {
 				mt.Put(s, 1, k, k)
 				v, ok := mt.Get(k)
 				if !ok || string(v) != string(k) {
-					testState.t.Fatalf("%v", fmt.Sprintf("mem key=%q seq=%d got=%q found=%v", k, s, v, ok))
+					testState.t.Errorf("mem key=%q seq=%d got=%q found=%v", k, s, v, ok)
+					return
 				}
 			}
 		}(w)
 	}
 	wg.Wait()
-	testState.t.Log(fmt.Sprint("PASS 320000 concurrent immutable memtable node insertions and point reads"))
+	testState.t.Log("PASS 320000 concurrent immutable memtable node insertions and point reads")
 }

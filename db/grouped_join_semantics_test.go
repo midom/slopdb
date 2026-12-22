@@ -52,9 +52,9 @@ func TestPrimaryKeyGroupedJoinOrdering(t *testing.T) {
 			query := "SELECT p.ID AS id,p.created_at AS dt,COUNT(t.term_taxonomy_id) AS n FROM main.entries p LEFT JOIN main.entry_groups t ON p.ID=t.object_id WHERE p.status='publish' GROUP BY p.ID ORDER BY p.created_at DESC"
 			var r *ExecResult
 			if prepared {
-				p, e := s.Prepare(query)
-				if e != nil {
-					t.Fatal(e)
+				p, prepareErr := s.Prepare(query)
+				if prepareErr != nil {
+					t.Fatal(prepareErr)
 				}
 				r, e = p.Exec()
 				p.Close()

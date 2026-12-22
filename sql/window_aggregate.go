@@ -21,13 +21,19 @@ type windowAggregate struct {
 	scales                      map[int]int64
 	total, correction           float64
 	extrema                     []int
+	memoryBytes                 int64
 }
 
-func (s *Schema) newWindowAggregate(f *FuncCallExpr, p []windowRow) (*windowAggregate, error) {
+func (s *Schema) newWindowAggregate(f *FuncCallExpr, p []windowRow, used int64) (*windowAggregate, error) {
 	switch f.Name {
 	case "COUNT", "SUM", "AVG", "MIN", "MAX":
 	default:
 		return nil, nil
+	}
+	baseBytes := used
+	used += int64(len(p)) * 256
+	if used > s.memoryBudget() {
+		return nil, fmt.Errorf("query memory budget exceeded by window aggregate arguments")
 	}
 	a := &windowAggregate{schema: s, name: f.Name, values: make([]Value, len(p))}
 	star := false
@@ -46,8 +52,13 @@ func (s *Schema) newWindowAggregate(f *FuncCallExpr, p []windowRow) (*windowAggr
 		if err != nil {
 			return nil, err
 		}
+		used += windowValueBytes(v)
+		if used > s.memoryBudget() {
+			return nil, fmt.Errorf("query memory budget exceeded by window aggregate arguments")
+		}
 		a.values[i] = v
 	}
+	a.memoryBytes = used - baseBytes
 	return a, nil
 }
 func (a *windowAggregate) accumulate(x float64) {

@@ -150,9 +150,15 @@ func renameDependencyExpr(expr Expression, table, newTable, oldCol, newCol strin
 			return &c, true, nil
 		case *SubqueryExpr:
 			renameViewSelect(x.Stmt, table, newTable, oldCol, newCol, renameOperation(oldCol))
+			if trigger {
+				rewriteQueryTriggerRefs(x.Stmt, table, newTable, oldCol, newCol)
+			}
 			return x, true, nil
 		case *ExistsExpr:
 			renameViewSelect(x.Stmt, table, newTable, oldCol, newCol, renameOperation(oldCol))
+			if trigger {
+				rewriteQueryTriggerRefs(x.Stmt, table, newTable, oldCol, newCol)
+			}
 			return x, true, nil
 		}
 		return e, false, nil
@@ -176,11 +182,14 @@ func renameDependencyStatement(stmt Statement, table, newTable, oldCol, newCol s
 	case *SelectStmt:
 		renameViewSelect(x, table, newTable, oldCol, newCol, renameOperation(oldCol))
 		if trigger {
-			rewriteSelectTriggerRefs(x, table, newTable, oldCol, newCol)
+			rewriteQueryTriggerRefs(x, table, newTable, oldCol, newCol)
 		}
 		return nil
 	case *UnionStmt:
 		renameCTEQuery(x, table, newTable, oldCol, newCol, renameOperation(oldCol))
+		if trigger {
+			rewriteQueryTriggerRefs(x, table, newTable, oldCol, newCol)
+		}
 		return nil
 	case *InsertStmt:
 		local = x.Table == table
@@ -200,6 +209,9 @@ func renameDependencyStatement(stmt Statement, table, newTable, oldCol, newCol s
 				return fmt.Errorf("rename of trigger DML with shadowing CTE is ambiguous")
 			}
 			renameCTEQuery(cte.Query, table, newTable, oldCol, newCol, renameOperation(oldCol))
+			if trigger {
+				rewriteQueryTriggerRefs(cte.Query, table, newTable, oldCol, newCol)
+			}
 		}
 	}
 	rewrite := func(e Expression) Expression {
@@ -234,7 +246,7 @@ func renameDependencyStatement(stmt Statement, table, newTable, oldCol, newCol s
 		if x.Select != nil {
 			renameViewSelect(x.Select, table, newTable, oldCol, newCol, renameOperation(oldCol))
 			if trigger {
-				rewriteSelectTriggerRefs(x.Select, table, newTable, oldCol, newCol)
+				rewriteQueryTriggerRefs(x.Select, table, newTable, oldCol, newCol)
 			}
 		}
 		if c := x.OnConflict; c != nil {
@@ -276,10 +288,41 @@ func renameDependencyStatement(stmt Statement, table, newTable, oldCol, newCol s
 	return nil
 }
 
-func rewriteSelectTriggerRefs(q *SelectStmt, table, newTable, oldCol, newCol string) {
+func rewriteQueryTriggerRefs(query Statement, table, newTable, oldCol, newCol string) {
 	rewrite := func(e Expression) Expression {
 		return renameDependencyExpr(e, table, newTable, oldCol, newCol, false, true)
 	}
+	var with *WithClause
+	switch q := query.(type) {
+	case *SelectStmt:
+		if q == nil {
+			return
+		}
+		with = q.With
+	case *UnionStmt:
+		if q == nil {
+			return
+		}
+		with = q.With
+		rewriteQueryTriggerRefs(q.Left, table, newTable, oldCol, newCol)
+		rewriteQueryTriggerRefs(q.Right, table, newTable, oldCol, newCol)
+		for i := range q.OrderBy {
+			q.OrderBy[i].Expr = rewrite(q.OrderBy[i].Expr)
+		}
+	default:
+		return
+	}
+	if with != nil {
+		for _, cte := range with.Entries {
+			rewriteQueryTriggerRefs(cte.Query, table, newTable, oldCol, newCol)
+		}
+	}
+	q, ok := query.(*SelectStmt)
+	if !ok {
+		return
+	}
+	rewriteQueryTriggerRefs(q.Compound, table, newTable, oldCol, newCol)
+	q.FromExpr = rewrite(q.FromExpr)
 	for i := range q.Columns {
 		q.Columns[i].Expr = rewrite(q.Columns[i].Expr)
 	}
@@ -291,10 +334,15 @@ func rewriteSelectTriggerRefs(q *SelectStmt, table, newTable, oldCol, newCol str
 	for i := range q.OrderBy {
 		q.OrderBy[i].Expr = rewrite(q.OrderBy[i].Expr)
 	}
+	for i := range q.Windows {
+		q.Windows[i].Spec, _ = mapWindowSpec(q.Windows[i].Spec, func(e Expression) (Expression, error) {
+			return rewrite(e), nil
+		})
+	}
 	for i := range q.Joins {
 		q.Joins[i].On = rewrite(q.Joins[i].On)
 		if q.Joins[i].Subquery != nil {
-			rewriteSelectTriggerRefs(q.Joins[i].Subquery, table, newTable, oldCol, newCol)
+			rewriteQueryTriggerRefs(q.Joins[i].Subquery, table, newTable, oldCol, newCol)
 		}
 	}
 }

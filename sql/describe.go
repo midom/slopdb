@@ -37,14 +37,17 @@ func (s *Schema) describeTable(name string, scope map[string][]ColumnDef, depth 
 		return nil, nil
 	}
 	name = strings.ToLower(name)
+	if c, ok := scope[name]; ok {
+		if c == nil {
+			return nil, fmt.Errorf("CTE %q has a forward or unsupported recursive reference", name)
+		}
+		return append([]ColumnDef(nil), c...), nil
+	}
 	if name == "sqlite_master" {
 		return describeColumns("type", "name", "tbl_name", "rootpage", "sql"), nil
 	}
 	if name == "sqlite_stat1" {
 		return describeColumns("tbl", "idx", "stat"), nil
-	}
-	if c, ok := scope[name]; ok {
-		return append([]ColumnDef(nil), c...), nil
 	}
 	if t := s.tables[name]; t != nil {
 		return append([]ColumnDef(nil), t.Columns...), nil
@@ -110,25 +113,39 @@ func (s *Schema) describeStatement(stmt Statement, outer map[string][]ColumnDef,
 		with = st.With
 	}
 	if with != nil {
+		// Reserve the complete lexical scope, including shadowed outer names.
+		// A forward reference must not accidentally resolve to a catalog table.
 		for _, cte := range with.Entries {
-			if with.Recursive && len(cte.Columns) > 0 {
-				for _, name := range cte.Columns {
-					scope[cte.Name] = append(scope[cte.Name], ColumnDef{Name: name, ColType: ColText})
+			scope[cte.Name] = nil
+		}
+		for _, cte := range with.Entries {
+			if cteReferences(cte.Query, cte.Name) > 0 {
+				if !with.Recursive {
+					return nil, fmt.Errorf("recursive CTE %q requires WITH RECURSIVE", cte.Name)
 				}
+				compound, _, err := validateRecursiveCTE(cte)
+				if err != nil {
+					return nil, err
+				}
+				anchor, err := s.describeStatement(compound.Left, scope, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				result, err := renameCTEColumns(&ResultSet{Columns: anchor}, cte.Columns)
+				if err != nil {
+					return nil, err
+				}
+				scope[cte.Name] = result.Columns
 			}
 			cols, err := s.describeStatement(cte.Query, scope, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			if len(cte.Columns) > 0 {
-				if len(cte.Columns) != len(cols) {
-					return nil, fmt.Errorf("CTE column count mismatch")
-				}
-				for i := range cols {
-					cols[i].Name = cte.Columns[i]
-				}
+			result, err := renameCTEColumns(&ResultSet{Columns: cols}, cte.Columns)
+			if err != nil {
+				return nil, err
 			}
-			scope[cte.Name] = cols
+			scope[cte.Name] = result.Columns
 		}
 	}
 	switch st := stmt.(type) {
@@ -156,6 +173,9 @@ func (s *Schema) describeStatement(stmt Statement, outer map[string][]ColumnDef,
 			return nil, err
 		}
 		all := append([]ColumnDef(nil), base...)
+		if st.JoinGroup {
+			all = qualifyJoinGroupColumns(base, st.From, st.FromAlias)
+		}
 		env := make(map[string]ColumnDef)
 		describeEnv(base, st.From, st.FromAlias, env)
 		for _, j := range st.Joins {
@@ -185,7 +205,11 @@ func (s *Schema) describeStatement(stmt Statement, outer map[string][]ColumnDef,
 			for name, col := range shared {
 				env[name] = col
 			}
-			all = appendJoinColumnDefs(all, cols, j)
+			if st.JoinGroup {
+				all = append(all, qualifyJoinGroupColumns(cols, j.Table, j.Alias)...)
+			} else {
+				all = appendJoinColumnDefs(all, cols, j)
+			}
 		}
 		for _, c := range scope["\x00outer"] {
 			if _, exists := env[c.Name]; !exists {
@@ -573,9 +597,17 @@ func (s *Schema) describeExpression(expr Expression, env map[string]ColumnDef, s
 		for n, c := range scope {
 			nested[n] = c
 		}
+		// Resolve correlations from the nearest query block first. Reusing the
+		// inherited slice puts older, shadowed columns ahead of the current env.
+		nested["\x00outer"] = make([]ColumnDef, 0, len(env)+len(scope["\x00outer"]))
 		for n, c := range env {
 			c.Name = n
 			nested["\x00outer"] = append(nested["\x00outer"], c)
+		}
+		for _, c := range scope["\x00outer"] {
+			if _, exists := env[c.Name]; !exists {
+				nested["\x00outer"] = append(nested["\x00outer"], c)
+			}
 		}
 		cols, err := s.describeStatement(e.Stmt, nested, depth+1)
 		if err != nil {

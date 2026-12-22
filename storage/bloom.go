@@ -1,9 +1,7 @@
 package storage
 
 import (
-	"hash"
 	"hash/fnv"
-	"math"
 )
 
 // The hash-count byte identifies filters using a rotated probe delta.
@@ -94,21 +92,3 @@ func (bf *BloomFilter) MayContain(filter []byte, key []byte) bool {
 	}
 	return true
 }
-
-var _ hash.Hash32 = fnv.New32a()
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-var _ = math.MaxFloat64

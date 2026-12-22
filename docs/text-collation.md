@@ -117,3 +117,23 @@ character into multiple wildcard positions. Exact historical MySQL UCA 4.0,
 `general_ci` implementation and its independently recorded weights remain
 separate. Applications requiring exact MySQL linguistic ordering across every
 historic UCA revision must account for this compatibility limit.
+
+## Unicode versions and existing databases
+
+The catalog records the normalization, case-folding, collation and Unicode table
+versions used for physical keys. A standalone database opened with different
+tables rebuilds affected clustered, secondary and fulltext keys atomically before
+admitting queries. New PRIMARY KEY or UNIQUE collisions abort the upgrade and
+preserve the old keys and version. Opens with matching versions trust maintained
+indexes and do not scan rows.
+
+Automatic upgrades respect `storage.Options.QueryMemoryBytes` (64 MiB by
+default). An upgrade that exceeds the budget fails before publishing changes;
+increase that option for an offline upgrade or use a toolchain with matching
+Unicode tables. Original TEXT payloads remain unchanged.
+
+Replicated databases reject mismatched key versions instead of making local
+writes outside Raft. Use matching Go/dependency Unicode tables across all
+members. Changing Unicode table versions for an existing cluster requires a
+logical export and rebuilding the cluster. Physical snapshots and backups retain
+the key-version metadata.

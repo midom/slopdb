@@ -137,9 +137,9 @@ func triggerExprDepends(expr Expression, table, column string, local, context bo
 				found = found || (len(parts) == 1 && local) || (len(parts) > 1 && (parts[len(parts)-2] == table || (context && (parts[len(parts)-2] == "old" || parts[len(parts)-2] == "new"))))
 			}
 		case *SubqueryExpr:
-			found = found || queryDependsOnColumn(x.Stmt, table, column, nil, nil)
+			found = found || triggerStatementDepends(x.Stmt, table, column, context)
 		case *ExistsExpr:
-			found = found || queryDependsOnColumn(x.Stmt, table, column, nil, nil)
+			found = found || triggerStatementDepends(x.Stmt, table, column, context)
 		}
 		return found, nil
 	})
@@ -159,7 +159,7 @@ func triggerStatementDepends(stmt Statement, table, column string, context bool)
 		if queryDependsOnColumn(q, table, column, nil, nil) {
 			return true
 		}
-		expressions = append(expressions, q.Where, q.Having)
+		expressions = append(expressions, q.FromExpr, q.Where, q.Having)
 		for _, c := range q.Columns {
 			expressions = append(expressions, c.Expr)
 		}
@@ -173,6 +173,9 @@ func triggerStatementDepends(stmt Statement, table, column string, context bool)
 			expressions = append(expressions, e.Expr)
 		}
 		expressions = append(expressions, q.GroupBy...)
+		for _, window := range q.Windows {
+			expressions = append(expressions, windowExpressions(window.Spec)...)
+		}
 		with = q.With
 		if q.Compound != nil && triggerStatementDepends(q.Compound, table, column, context) {
 			return true
@@ -181,7 +184,13 @@ func triggerStatementDepends(stmt Statement, table, column string, context bool)
 		if q == nil {
 			return false
 		}
-		return triggerStatementDepends(q.Left, table, column, context) || triggerStatementDepends(q.Right, table, column, context)
+		if triggerStatementDepends(q.Left, table, column, context) || triggerStatementDepends(q.Right, table, column, context) {
+			return true
+		}
+		with = q.With
+		for _, order := range q.OrderBy {
+			expressions = append(expressions, order.Expr)
+		}
 	case *InsertStmt:
 		local = q.Table == table
 		if local && (len(q.ColumnNames) == 0 || containsColumn(q.ColumnNames, column)) {

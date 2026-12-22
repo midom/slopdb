@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"slopdb/internal/display"
 	"slopdb/sql"
 	"slopdb/storage"
 )
@@ -356,17 +357,17 @@ func (db *Database) execAdmittedStatementsInto(ctx context.Context, stmts []sql.
 			if err == nil && onlineIndexStatement(schema, stmt) {
 				result, err = db.execOnlineIndex(ctx, schema, stmt, lockTimeout, &lockDeadline)
 			} else if err == nil {
-				switch stmt.(type) {
+				switch resolved := stmt.(type) {
 				case *sql.SessionVariableStmt, *sql.BeginStmt, *sql.SetIsolationStmt, *sql.SetConstraintsStmt, *sql.CommitStmt, *sql.RollbackStmt, *sql.SavepointStmt, *sql.ReleaseStmt, *sql.SelectStmt, *sql.UnionStmt, *sql.ExplainStmt, *sql.ShowStmt, *sql.VacuumStmt:
 					result, err = executor.execStatement(stmt)
 				case *sql.NamespaceStmt:
-					if stmt.(*sql.NamespaceStmt).Operation == "use" || stmt.(*sql.NamespaceStmt).Operation == "search_path" {
+					if resolved.Operation == "use" || resolved.Operation == "search_path" {
 						result, err = executor.execStatement(stmt)
 					} else {
 						err = schema.ExecuteStatement(func() error { var e error; result, e = executor.execStatement(stmt); return e })
 					}
 				case *sql.PragmaStmt:
-					if stmt.(*sql.PragmaStmt).Name == "page_size" {
+					if resolved.Name == "page_size" {
 						result, err = executor.execStatement(stmt)
 					} else {
 						err = schema.ExecuteStatement(func() error { var e error; result, e = executor.execStatement(stmt); return e })
@@ -867,6 +868,9 @@ func hexEncode(data []byte) string {
 }
 
 func FormatResult(result *ExecResult) string {
+	if result == nil {
+		return ""
+	}
 	var b strings.Builder
 
 	if result.LastID > 0 {
@@ -876,11 +880,11 @@ func FormatResult(result *ExecResult) string {
 	if len(result.Columns) > 0 && len(result.Rows) > 0 {
 		widths := make([]int, len(result.Columns))
 		for i, col := range result.Columns {
-			widths[i] = len(col.ResultName())
+			widths[i] = display.Width(col.ResultName())
 		}
 		for _, row := range result.Rows {
 			for i, col := range result.Columns {
-				w := len(row[col.Name].String())
+				w := display.Width(row[col.Name].String())
 				if w > widths[i] {
 					widths[i] = w
 				}
@@ -891,7 +895,7 @@ func FormatResult(result *ExecResult) string {
 			if i > 0 {
 				b.WriteString(" | ")
 			}
-			fmt.Fprintf(&b, "%-*s", widths[i], col.ResultName())
+			b.WriteString(display.PadRight(col.ResultName(), widths[i]))
 		}
 		b.WriteString("\n")
 		for i, w := range widths {
@@ -907,7 +911,7 @@ func FormatResult(result *ExecResult) string {
 				if i > 0 {
 					b.WriteString(" | ")
 				}
-				fmt.Fprintf(&b, "%-*s", widths[i], row[col.Name].String())
+				b.WriteString(display.PadRight(row[col.Name].String(), widths[i]))
 			}
 			b.WriteString("\n")
 		}

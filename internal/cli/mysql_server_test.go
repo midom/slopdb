@@ -55,7 +55,7 @@ func TestLoadMySQLTLS(t *testing.T) {
 				t.Fatalf("TLS configuration: %+v", cfg)
 			}
 			if tc.ca != "" {
-				if cfg.ClientAuth != tls.RequireAndVerifyClientCert || cfg.ClientCAs == nil || len(cfg.ClientCAs.Subjects()) != 1 {
+				if cfg.ClientAuth != tls.RequireAndVerifyClientCert || cfg.ClientCAs == nil || !cfg.ClientCAs.Equal(ca.Pool()) {
 					t.Fatal("client CA did not require verified certificates")
 				}
 			} else if cfg.ClientAuth != tls.NoClientCert {

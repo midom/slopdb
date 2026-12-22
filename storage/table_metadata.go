@@ -55,8 +55,15 @@ func (r *SSTableReader) decodeTableMetadata(data []byte) error {
 	if err != nil || len(last) < 8 {
 		return fmt.Errorf("invalid table metadata largest key")
 	}
-	smallest, largest := ParseInternalKey(first), ParseInternalKey(last)
-	if bytes.Compare(smallest.UserKey, largest.UserKey) > 0 || smallest.SeqNum > maxSeq || largest.SeqNum > maxSeq || len(remaining) < 4 {
+	smallest, err := parseSSTableInternalKey(first)
+	if err != nil {
+		return err
+	}
+	largest, err := parseSSTableInternalKey(last)
+	if err != nil {
+		return err
+	}
+	if smallest.Compare(largest) > 0 || smallest.SeqNum > maxSeq || largest.SeqNum > maxSeq || len(remaining) < 4 {
 		return fmt.Errorf("invalid table metadata bounds")
 	}
 	count := binary.LittleEndian.Uint32(remaining)
@@ -88,4 +95,11 @@ func (r *SSTableReader) decodeTableMetadata(data []byte) error {
 	r.sequenceBoundsKnown = true
 	r.meta = FileMetaData{FileSize: r.fileSize, Smallest: smallest, Largest: largest, hasRangeDeletes: len(ranges) != 0}
 	return nil
+}
+
+func parseSSTableInternalKey(data []byte) (InternalKey, error) {
+	if len(data) < 8 || data[len(data)-8] > kTypeRangeDelete {
+		return InternalKey{}, fmt.Errorf("invalid SSTable internal key encoding")
+	}
+	return ParseInternalKey(data), nil
 }

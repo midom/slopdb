@@ -32,20 +32,21 @@ func runWireServers(endpoints []wireEndpoint) error {
 	return serveWireServers(ctx, endpoints)
 }
 
-func serveWireServers(ctx context.Context, endpoints []wireEndpoint) error {
+func serveWireServers(ctx context.Context, endpoints []wireEndpoint) (err error) {
 	if len(endpoints) == 0 {
 		return fmt.Errorf("at least one SQL endpoint is required")
 	}
-	var err error
 	var closeOnce sync.Once
 	closeServers := func() {
 		closeOnce.Do(func() {
 			var wg sync.WaitGroup
-			for _, endpoint := range endpoints {
+			failures := make([]error, len(endpoints))
+			for i, endpoint := range endpoints {
 				wg.Add(1)
-				go func(s protocolServer) { defer wg.Done(); _ = s.Close() }(endpoint.server)
+				go func(i int, s protocolServer) { defer wg.Done(); failures[i] = s.Close() }(i, endpoint.server)
 			}
 			wg.Wait()
+			err = errors.Join(append([]error{err}, failures...)...)
 		})
 	}
 	defer closeServers()
@@ -98,12 +99,12 @@ func serveWireServers(ctx context.Context, endpoints []wireEndpoint) error {
 	case err = <-results:
 		remaining--
 	}
+	if errors.Is(err, net.ErrClosed) && ctx.Err() != nil {
+		err = nil
+	}
 	closeServers()
 	for ; remaining > 0; remaining-- {
 		<-results
-	}
-	if errors.Is(err, net.ErrClosed) && ctx.Err() != nil {
-		return nil
 	}
 	return err
 }

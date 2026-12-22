@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"slopdb/db"
 	"slopdb/storage"
@@ -71,7 +72,7 @@ func TestBatchTransactions(testT *testing.T) {
 		r, e = s.Exec("SELECT * FROM t WHERE id=1010")
 		batchTransactionsMust(testState, e)
 		batchTransactionsCheck(testState, len(r.Rows) == 0, "failed statement writes retained")
-		zero := o.LockTimeout - o.LockTimeout
+		zero := time.Duration(0)
 		_, e = d.ExecWithOptions("INSERT INTO t VALUES(1010,0)", db.ExecOptions{LockTimeout: &zero})
 		batchTransactionsMust(testState, e)
 		run("DELETE FROM t WHERE id=1010")

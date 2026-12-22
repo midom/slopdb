@@ -77,14 +77,14 @@ func TestSSTableMetadata(testT *testing.T) {
 	sSTableMetadataCheck(testState, e != nil, "lazy data CRC missed")
 	r.Close()
 	sSTableMetadataCorrupt(testState, p, dir+"/bad-filter.sst", int(filterOff))
-	r, e = storage.OpenSSTable(dir + "/bad-filter.sst")
+	_, e = storage.OpenSSTable(dir + "/bad-filter.sst")
 	sSTableMetadataCheck(testState, e != nil, "filter CRC ignored")
 	sSTableMetadataCorrupt(testState, p, dir+"/bad-meta.sst", metaOff+8)
-	r, e = storage.OpenSSTable(dir + "/bad-meta.sst")
+	_, e = storage.OpenSSTable(dir + "/bad-meta.sst")
 	sSTableMetadataCheck(testState, e != nil, "metadata CRC ignored")
 	missing := dir + "/missing-metadata.sst"
 	sSTableMetadataMust(testState, os.WriteFile(missing, append(append([]byte(nil), data[:metaOff]...), footer...), 0600))
-	r, e = storage.OpenSSTable(missing)
+	_, e = storage.OpenSSTable(missing)
 	sSTableMetadataCheck(testState, e != nil, "missing metadata accepted")
 	sidecars, e := filepath.Glob(dir + "/*.meta")
 	sSTableMetadataMust(testState, e)
@@ -132,8 +132,8 @@ func TestSSTableMetadata(testT *testing.T) {
 		bad[len(bad)-49] ^= 1
 		sSTableMetadataMust(testState, os.WriteFile(files[0], bad, 0600))
 		sSTableMetadataMust(testState, os.Remove(d+"/MANIFEST"))
-		l, e = testState.openStorage(d, opt)
+		_, e = testState.openStorage(d, opt)
 		sSTableMetadataCheck(testState, e != nil, "corrupt metadata directory recovery ignored")
 	}
-	testState.t.Log(fmt.Sprint("PASS metadata/filter CRC, lazy data CRC, range summaries, empty ranges, max sequence and missing-MANIFEST recovery in all durability modes"))
+	testState.t.Log("PASS metadata/filter CRC, lazy data CRC, range summaries, empty ranges, max sequence and missing-MANIFEST recovery in all durability modes")
 }

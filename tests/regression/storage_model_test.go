@@ -156,7 +156,7 @@ func TestStorageModel(testT *testing.T) {
 	want["k000"] = "after reopen"
 	storageModelVerify(testState, l, want, nil)
 	storageModelMust(testState, l.Close())
-	testState.t.Log(fmt.Sprint("PASS randomized snapshots, ranges, compaction, cache eviction, reopen, iterators"))
+	testState.t.Log("PASS randomized snapshots, ranges, compaction, cache eviction, reopen, iterators")
 	dir = testState.path("godb_review_concurrent")
 	os.RemoveAll(dir)
 	l, e = testState.openStorage(dir, opt)
@@ -168,11 +168,18 @@ func TestStorageModel(testT *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 80; i++ {
 				key := fmt.Sprintf("thread%d:%03d", g, i)
-				storageModelMust(testState, l.Put([]byte(key), []byte("value")))
+				if err := l.Put([]byte(key), []byte("value")); err != nil {
+					testState.t.Error(err)
+					return
+				}
 				v, ok, e := l.Get([]byte(key))
-				storageModelMust(testState, e)
+				if e != nil {
+					testState.t.Error(e)
+					return
+				}
 				if !ok || string(v) != "value" {
-					testState.t.Fatalf("%v", "concurrent get")
+					testState.t.Error("concurrent get")
+					return
 				}
 				if i%15 == 0 {
 					it := l.NewIterator()
@@ -199,7 +206,7 @@ func TestStorageModel(testT *testing.T) {
 		testState.t.Fatalf("%v", fmt.Sprintf("concurrent persistence keys=%d", n))
 	}
 	storageModelMust(testState, l.Close())
-	testState.t.Log(fmt.Sprint("PASS concurrent storage"))
+	testState.t.Log("PASS concurrent storage")
 	path := testState.path("boundaries.wal")
 	w, e := storage.NewWalWriter(path)
 	storageModelMust(testState, e)
@@ -224,5 +231,5 @@ func TestStorageModel(testT *testing.T) {
 		testState.t.Fatalf("%v", e)
 	}
 	storageModelMust(testState, r.Close())
-	testState.t.Log(fmt.Sprint("PASS WAL boundaries and empty records"))
+	testState.t.Log("PASS WAL boundaries and empty records")
 }

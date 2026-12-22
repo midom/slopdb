@@ -86,9 +86,7 @@ func mysqlRandSeed(value Value) uint32 {
 	}
 	if value.Type == ColText || value.Type == ColBlob {
 		text := strings.TrimSpace(mysqlStringValue(value))
-		if strings.HasPrefix(text, "+") {
-			text = text[1:]
-		}
+		text = strings.TrimPrefix(text, "+")
 		if !strings.HasPrefix(text, "-") {
 			end := 0
 			for end < len(text) && text[end] >= '0' && text[end] <= '9' {

@@ -119,6 +119,7 @@ func TestCopyLibPQAndAtomicFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	//lint:ignore SA1019 Verify compatibility with existing lib/pq clients using the legacy builder.
 	stmt, err := tx.Prepare(pq.CopyIn("copy_atomic", "id", "v"))
 	if err != nil {
 		t.Fatal(err)
@@ -262,7 +263,7 @@ func TestCopyCancellationDisconnectAndBinaryErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request, err := (&pgproto3.CancelRequest{ProcessID: id, SecretKey: secret}).Encode(nil)
+	request, err := (&pgproto3.CancelRequest{ProcessID: id, SecretKey: binary.BigEndian.AppendUint32(nil, secret)}).Encode(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

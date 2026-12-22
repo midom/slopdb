@@ -2,11 +2,17 @@
 
 Run from the repository root:
 
+The root and native benchmark modules require Go 1.26.10 or newer and recommend
+Go 1.27.3. CI tests the minimum supported release family with
+`GOTOOLCHAIN=local` as well as the current stable Go release.
+
 ```sh
 go build -o slopdb .
-go test ./...
-go test -race ./...
+go test ./... -count=1 -timeout 10m
+go test -race ./... -count=1 -timeout 10m
 go vet ./...
+git diff --check
+python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
 The Go tests include the regression and functionality checks previously kept as
@@ -31,6 +37,20 @@ go test ./sql -run '^$' -fuzz FuzzParse -fuzztime 30s
 | Exact numeric hashing, DECIMAL/REAL/unsigned membership and joins, set operations, grouping alias precedence and projection ownership | `sql/numeric_identity_test.go`, `aggregate_identity_reuse_test.go`, `tests/regression/numeric_grouping_regressions_test.go` | Prepared execution, multiple dialects, indexed/reopened controls and spilled DISTINCT/grouping |
 | SQL execution, grouping, joins, subqueries, OR paths, LIKE and index boundaries | `tests/regression/sql_differential_test.go`, `testdata/` | `sql_differential_review.go`, `performance_execution_review.go`, `join_optimization_review.go` |
 | Statement caches, prepared joins, transactions, savepoints and changing index keys | `tests/regression/execution_state_test.go`, `join_state_test.go` | `performance_state_review.go`, `join_state_review.go` |
+| Correlated named windows, annotated-value memoization, derived-table validation, fixed-width binary ALTER and renamed foreign-key modes | `tests/regression/subquery_schema_regressions_test.go` | Prepared/metadata controls, volatile expressions, index integrity, savepoint rollback and close/reopen checks |
+| Pairwise subquery membership, recursive CTE metadata and nearest-scope correlated type inference | `tests/regression/query_semantics_more_test.go` | BINARY/collation/ENUM comparisons, NULL and empty sets, lexical CTE guardrails and prepared parameter/result descriptions |
+| Window navigation argument evaluation and nested trigger column dependencies/renames | `tests/regression/window_trigger_regressions_test.go` | Independent SQLite counter references, prepared execution, input errors, memory limits, DROP CASCADE, savepoint rollback and reopen |
+| Auxiliary catalog corruption and Unicode key-version upgrades | `sql/schema_metadata_validation_test.go`, `sql/collation_version_test.go` | Invalid JSON/lengths, nil storage, atomic clustered/secondary-key rewrites, collision rollback and replica write exclusion |
+| Manifest validation, file/sequence exhaustion, invalid SSTable ordering and restart arrays | `storage/manifest_validation_test.go`, `storage/block_validation_audit_test.go` | Checksums, legacy manifests, malformed metadata, all-or-nothing writes, preserved WAL evidence and decoder fuzz seeds |
+| Database lock exclusion and release | `storage/file_lock_test.go` | A second opener fails without modifying the owner record; closing the owner permits reopening |
+| Backup reservation recovery, integrity compatibility and SSTable read lifetimes | `storage/backup_audit_test.go`, `manifest_validation_test.go`, `internal_key_validation_test.go`, `sstable_lifetime_unix_test.go`, `table_metadata_validation_test.go`, `integrity_metadata_audit_test.go` | Active/stale destination locks, legacy manifests, empty keys, canceled empty databases, malformed internal keys and metadata, manifest/header/data agreement, released cache pins and caller ownership |
+| Window expression/result memory accounting | `tests/regression/window_memory_audit_test.go` | Aggregate arguments, partition/order keys, retained outputs across calls and early stopping of oversized navigation defaults |
+| Maintenance/connection-reset admission and CLI failure handling | `db/admission_audit_test.go`, `driver/admission_test.go`, `internal/cli/open_audit_test.go`, `shutdown_error_audit_test.go` | Caller contexts, failed resets, usable handles after failed database switches and retained server shutdown errors |
+| Raft pruning endpoints and snapshot history anchors | `replication/store_range_audit_test.go` | Endpoints beyond the last log, newer snapshot anchors, deletion/reopen/append and decoder fuzz seeds |
+| Session/driver admission cancellation and typed-nil parsed reads | `db/admission_audit_test.go`, `driver/admission_test.go`, `sql/catalog_gate_context_test.go` | Caller context propagation, observed wait registration, canceled catalog writers and reusable gates |
+| Encoded COPY record limits and bounded protocol decoders | `postgresserver/copy_limits_audit_test.go`, protocol/packet fuzz tests | Quote/delimiter overhead, existing PostgreSQL reference fixtures and malformed frontend packets |
+| Shared complete-write handling and replication frame/authentication I/O | `internal/wire/io_test.go`, `replication/io_audit_test.go` | Partial/zero/invalid writes, complete snapshot frames, authenticated handshakes and strict endpoint parsing |
+| CSV escaping, atomic table creation during import and Unicode result widths | `internal/cli/audit_regressions_test.go`, `internal/display/text_test.go` | Custom NULL strings, failed/successful imports, namespaces, combining characters and wide text |
 | Read plans, projection, views and indexed/scan equivalence | `tests/regression/read_executor_test.go`, `indexed_read_plans_test.go`, `tuple_read_plans_test.go` | `standard_read_executor_review.go`, `standard_read_plan_strict_review.go`, `tuple_plan_review.go` |
 | Join star metadata, NATURAL/USING projection, aliased correlation, MySQL mixed numeric comparisons, nullable cascades and grandfathered lengths | `tests/regression/sql_correctness_regressions_test.go` | Independent expected rows, indexed/prepared controls, statement rollback and close/reopen checks |
 | Inline/composite indexes, uniqueness, ALTER, dump/restore and diagnostic repair | `tests/regression/inline_indexes_test.go` | `standard_inline_indexes_review.go` |
@@ -122,6 +142,38 @@ from the ordinary test suite. The existing [TPC-H runner](cmd/tpch/README.md),
 document their inputs and commands. The native comparison runners live in nested
 Go modules and have their own Go/CGO requirements; `go test ./...` covers the root
 module without installing those drivers.
+
+## Static analysis and dependency checks
+
+CI runs pinned Staticcheck and govulncheck tools for the root and both native
+benchmark modules on the current stable Go release:
+
+```sh
+go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+staticcheck -checks=SA*,S*,-SA1012 ./...
+govulncheck ./...
+```
+
+The SA1012 exclusion retains intentional nil-context API tests. Native benchmark
+modules can be checked separately from their directories; they retain their
+engine versions for comparable measurements. Historical benchmark reports keep
+the compiler and engine versions actually measured.
+
+Decoder fuzz targets include `FuzzParse`, `FuzzDecodeManifest`,
+`FuzzBlockIterator`, `FuzzReadLogicalPacket`, `FuzzDecodeFrontendMessage`,
+`FuzzJSONInputs`, `FuzzConsensusLogDecoder`, and `FuzzCopyTextRecords`.
+Their seeds run in ordinary tests; select a single package/target for timed
+fuzzing. Failed worker goroutines report test errors and return, releasing their
+snapshot/WaitGroup resources instead of calling `Fatalf` outside the test goroutine.
+
+Storage MANIFEST writers use version 2 with a CRC; readers accept legacy version
+1 as well. Older SlopDB binaries cannot read version 2 manifests. Corrupt
+manifests, catalogs, restart arrays and overflowing persisted sequence values
+fail explicitly. Recovery failures preserve WAL evidence.
+
+Unicode key-version upgrades and their replication restrictions are described in
+[text collation](docs/text-collation.md#unicode-versions-and-existing-databases).
 
 Catalog performance benchmarks are in `db/catalog_benchmark_test.go`. See
 [catalog measurements](docs/catalog-performance.md) for isolated point SELECTs,

@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"slopdb/db"
+	"slopdb/internal/display"
+	"slopdb/sql"
 )
 
 type cliState struct {
@@ -47,7 +49,7 @@ func formatResultTable(result *db.ExecResult) string {
 	var b strings.Builder
 	widths := make([]int, len(result.Columns))
 	for i, col := range result.Columns {
-		widths[i] = len(col.ResultName())
+		widths[i] = display.Width(col.ResultName())
 	}
 	for _, row := range result.Rows {
 		for i, col := range result.Columns {
@@ -56,8 +58,8 @@ func formatResultTable(result *db.ExecResult) string {
 			if !v.Null {
 				s = v.String()
 			}
-			if len(s) > widths[i] {
-				widths[i] = len(s)
+			if width := display.Width(s); width > widths[i] {
+				widths[i] = width
 			}
 		}
 	}
@@ -65,7 +67,7 @@ func formatResultTable(result *db.ExecResult) string {
 		if i > 0 {
 			b.WriteString(" | ")
 		}
-		fmt.Fprintf(&b, "%-*s", widths[i], col.ResultName())
+		b.WriteString(display.PadRight(col.ResultName(), widths[i]))
 	}
 	b.WriteString("\n")
 	for i, w := range widths {
@@ -85,7 +87,7 @@ func formatResultTable(result *db.ExecResult) string {
 			if !v.Null {
 				s = v.String()
 			}
-			fmt.Fprintf(&b, "%-*s", widths[i], s)
+			b.WriteString(display.PadRight(s, widths[i]))
 		}
 		b.WriteString("\n")
 	}
@@ -110,12 +112,11 @@ func formatResultCSV(result *db.ExecResult) string {
 			}
 			b.WriteByte('"')
 			v := row[col.Name]
-			if v.Null {
-				b.WriteString(cliCfg.nullStr)
-			} else {
-				s := v.String()
-				b.WriteString(strings.ReplaceAll(s, `"`, `""`))
+			value := cliCfg.nullStr
+			if !v.Null {
+				value = v.String()
 			}
+			b.WriteString(strings.ReplaceAll(value, `"`, `""`))
 			b.WriteByte('"')
 		}
 		b.WriteByte('\n')
@@ -203,7 +204,7 @@ func formatResultBox(result *db.ExecResult) string {
 	}
 	widths := make([]int, len(result.Columns))
 	for i, col := range result.Columns {
-		widths[i] = len(col.ResultName())
+		widths[i] = display.Width(col.ResultName())
 	}
 	for _, row := range result.Rows {
 		for i, col := range result.Columns {
@@ -212,8 +213,8 @@ func formatResultBox(result *db.ExecResult) string {
 			if !v.Null {
 				s = v.String()
 			}
-			if len(s) > widths[i] {
-				widths[i] = len(s)
+			if width := display.Width(s); width > widths[i] {
+				widths[i] = width
 			}
 		}
 	}
@@ -231,7 +232,7 @@ func formatResultBox(result *db.ExecResult) string {
 		if i > 0 {
 			b.WriteString("\u2502")
 		}
-		fmt.Fprintf(&b, " %-*s ", widths[i], col.ResultName())
+		fmt.Fprintf(&b, " %s ", display.PadRight(col.ResultName(), widths[i]))
 	}
 	b.WriteString("\u2502\n")
 	b.WriteString("\u251c")
@@ -253,7 +254,7 @@ func formatResultBox(result *db.ExecResult) string {
 			if !v.Null {
 				s = v.String()
 			}
-			fmt.Fprintf(&b, " %-*s ", widths[i], s)
+			fmt.Fprintf(&b, " %s ", display.PadRight(s, widths[i]))
 		}
 		b.WriteString("\u2502\n")
 	}
@@ -398,6 +399,18 @@ func handleImport(filePath, tableName string) {
 		fmt.Fprintf(os.Stderr, "Error: cannot read CSV header: %v\n", err)
 		return
 	}
+	_, path, err := currentDB.NamespaceSettings(context.Background())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error reading import namespace: %v\n", err)
+		return
+	}
+	ctx := sql.WithNamespaceSearchPath(context.Background(), path)
+	transaction, err := currentDB.BeginContext(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error starting import: %v\n", err)
+		return
+	}
+	defer transaction.Rollback()
 
 	if currentDB.GetCreateTableSQL(tableName) == "" {
 		var cols []string
@@ -411,14 +424,14 @@ func handleImport(filePath, tableName string) {
 			cols = append(cols, quoteCLIIdentifier(col)+" TEXT")
 		}
 		createSQL := "CREATE TABLE " + quoteCLIIdentifier(tableName) + " (" + strings.Join(cols, ", ") + ")"
-		_, err := currentDB.ExecContext(context.Background(), createSQL)
+		_, err := transaction.ExecContext(ctx, createSQL)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error creating table: %v\n", err)
 			return
 		}
 	}
 
-	rows, err := currentDB.Query("SELECT * FROM " + quoteCLIIdentifier(tableName) + " LIMIT 0")
+	rows, err := transaction.QueryContext(ctx, "SELECT * FROM "+quoteCLIIdentifier(tableName)+" LIMIT 0")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading table columns: %v\n", err)
 		return
@@ -433,7 +446,7 @@ func handleImport(filePath, tableName string) {
 		fmt.Fprintf(os.Stderr, "Error: CSV has %d columns, table has %d\n", len(headers), len(names))
 		return
 	}
-	count, err := currentDB.BulkInsert(context.Background(), tableName, names, func(ctx context.Context) ([]any, error) {
+	count, err := transaction.BulkInsert(ctx, tableName, names, func(ctx context.Context) ([]any, error) {
 		record, readErr := reader.Read()
 		if readErr != nil {
 			return nil, readErr
@@ -448,6 +461,10 @@ func handleImport(filePath, tableName string) {
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Import failed; all rows rolled back: %v\n", err)
+		return
+	}
+	if err := transaction.CommitContext(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "Import commit failed: %v\n", err)
 		return
 	}
 	fmt.Fprintf(os.Stderr, "Imported %d rows into %q\n", count, tableName)
@@ -506,13 +523,6 @@ func handleOpen(cmd string) {
 		}
 	}
 
-	if currentDB != nil {
-		if err := currentDB.Close(); err != nil {
-			fmt.Fprintf(os.Stderr, "Error closing database: %v\n", err)
-			return
-		}
-	}
-
 	if filePath == "" {
 		tmpDir, err := os.MkdirTemp("", "slopdb_mem_*")
 		if err != nil {
@@ -520,17 +530,43 @@ func handleOpen(cmd string) {
 			return
 		}
 		filePath = tmpDir
-	} else if newFlag {
-		os.RemoveAll(filePath)
+	}
+	// A different destination can be validated before releasing the current
+	// handle. Keep it usable when the replacement cannot be opened.
+	samePath := filePath == currentDBPath
+	if current, err := os.Stat(currentDBPath); err == nil {
+		if target, err := os.Stat(filePath); err == nil {
+			samePath = os.SameFile(current, target)
+		}
+	}
+	closeFirst := samePath || newFlag
+	if closeFirst && currentDB != nil {
+		if err := currentDB.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "Error closing database: %v\n", err)
+			return
+		}
+	}
+	if newFlag {
+		if err := os.RemoveAll(filePath); err != nil {
+			fmt.Fprintf(os.Stderr, "Error clearing database %q: %v\n", filePath, err)
+			return
+		}
 	}
 
 	opt := currentDBOptions
-	var err error
-	currentDB, err = db.Open(filePath, opt)
+	next, err := db.Open(filePath, opt)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error opening %q: %v\n", filePath, err)
 		return
 	}
+	if !closeFirst && currentDB != nil {
+		if err := currentDB.Close(); err != nil {
+			_ = next.Close()
+			fmt.Fprintf(os.Stderr, "Error closing database: %v\n", err)
+			return
+		}
+	}
+	currentDB = next
 	currentDBPath = filePath
 	fmt.Fprintf(os.Stderr, "Opened database: %s\n", filePath)
 }

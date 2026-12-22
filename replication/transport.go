@@ -40,7 +40,7 @@ func parseEndpoint(s string) (endpoint, error) {
 		}
 		return endpoint{"tcp", u.Host}, nil
 	case "unix":
-		if u.Host != "" || !strings.HasPrefix(u.Path, "/") {
+		if u.Host != "" || u.User != nil || !strings.HasPrefix(u.Path, "/") {
 			return endpoint{}, fmt.Errorf("Unix endpoint requires an absolute path")
 		}
 		return endpoint{"unix", u.Path}, nil
@@ -118,7 +118,7 @@ func authenticate(c net.Conn, token, cluster string, server bool) error {
 		if _, e := rand.Read(a[:]); e != nil {
 			return e
 		}
-		if _, e := c.Write(a[:]); e != nil {
+		if e := wire.WriteAll(c, a[:]); e != nil {
 			return e
 		}
 		var request [64]byte
@@ -129,8 +129,7 @@ func authenticate(c net.Conn, token, cluster string, server bool) error {
 		if !hmac.Equal(request[32:], tag(token, "client", cluster, a[:], b[:])) {
 			return fmt.Errorf("Raft authentication failed")
 		}
-		_, e := c.Write(tag(token, "server", cluster, a[:], b[:]))
-		return e
+		return wire.WriteAll(c, tag(token, "server", cluster, a[:], b[:]))
 	}
 	if _, e := io.ReadFull(c, a[:]); e != nil {
 		return e
@@ -138,7 +137,7 @@ func authenticate(c net.Conn, token, cluster string, server bool) error {
 	if _, e := rand.Read(b[:]); e != nil {
 		return e
 	}
-	if _, e := c.Write(append(b[:], tag(token, "client", cluster, a[:], b[:])...)); e != nil {
+	if e := wire.WriteAll(c, append(b[:], tag(token, "client", cluster, a[:], b[:])...)); e != nil {
 		return e
 	}
 	var reply [32]byte

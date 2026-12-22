@@ -281,11 +281,10 @@ func (s *Schema) executeJoins(stmt *SelectStmt, baseRows []map[string]Value, bas
 			}
 		}
 	}
-	for _, row := range baseRows {
-		for name := range row {
+	if len(baseRows) > 0 {
+		for name := range baseRows[0] {
 			leftNames[name] = true
 		}
-		break
 	}
 	allInner := !trackKeys
 	for _, jc := range stmt.Joins {

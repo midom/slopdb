@@ -69,7 +69,10 @@ func (r *SSTableReader) pointLookup(key []byte, snapshot uint64, workspace *poin
 		data = BlockIterator{block: reader, key: workspace.dataKey[:0], reuseKey: true, err: reader.err}
 		data.Seek(key)
 		for data.Valid() {
-			k := ParseInternalKey(data.Key())
+			k, err := parseSSTableInternalKey(data.Key())
+			if err != nil {
+				return KeyValue{}, false, rd, err
+			}
 			cmp := bytes.Compare(k.UserKey, key)
 			if cmp > 0 {
 				return KeyValue{}, false, rd, nil

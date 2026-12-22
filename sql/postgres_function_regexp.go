@@ -148,7 +148,6 @@ func postgresOverlay(s *Schema, a []Value) (Value, error) {
 	binary := a[0].Type == ColBlob && a[1].Type == ColBlob
 	source, replacement := []rune(postgresText(a[0])), []rune(postgresText(a[1]))
 	if binary {
-		source, replacement = []rune(string(a[0].Blob)), []rune(string(a[1].Blob))
 		source = make([]rune, len(a[0].Blob))
 		replacement = make([]rune, len(a[1].Blob))
 		for i, b := range a[0].Blob {

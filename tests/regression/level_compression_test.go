@@ -139,7 +139,7 @@ func levelCompressionPolicy(testState *regressionEnv) {
 			levelCompressionMust(testState, l.Close())
 		}
 	}
-	testState.t.Log(fmt.Sprint("PASS default/auto L0 raw, L6 zstd; explicit codec overrides; all WAL modes; reopen; caller options preserved; flush after compaction"))
+	testState.t.Log("PASS default/auto L0 raw, L6 zstd; explicit codec overrides; all WAL modes; reopen; caller options preserved; flush after compaction")
 }
 func levelCompressionBackground(testState *regressionEnv) {
 	testState.t.Helper()
@@ -171,7 +171,7 @@ func levelCompressionBackground(testState *regressionEnv) {
 		levelCompressionCheck(testState, ok && bytes.Equal(got, value), "background persistence")
 	}
 	levelCompressionMust(testState, l.Close())
-	testState.t.Log(fmt.Sprint("PASS automatic background compaction writes zstd in L1; flush writes raw L0"))
+	testState.t.Log("PASS automatic background compaction writes zstd in L1; flush writes raw L0")
 }
 func levelCompressionCli(testState *regressionEnv) {
 	testState.t.Helper()
@@ -202,7 +202,7 @@ func levelCompressionCli(testState *regressionEnv) {
 			levelCompressionCheck(testState, levelCompressionDirTags(testState, path)[2] > 0, "CLI compaction must use zstd")
 		}
 	}
-	testState.t.Log(fmt.Sprint("PASS CLI default and --compression=auto, .open policy preservation, VACUUM to zstd"))
+	testState.t.Log("PASS CLI default and --compression=auto, .open policy preservation, VACUUM to zstd")
 }
 func TestLevelCompression(testT *testing.T) {
 	testState := newRegressionEnv(testT)

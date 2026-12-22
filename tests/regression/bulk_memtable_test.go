@@ -137,11 +137,21 @@ func TestBulkMemtable(testT *testing.T) {
 				}
 				s := l.Snapshot()
 				a, pa, e := l.GetAt([]byte("a"), s)
-				bulkMemtableMust(testState, e)
+				if e != nil {
+					l.ReleaseSnapshot(s)
+					testState.t.Error(e)
+					return
+				}
 				z, pz, e := l.GetAt([]byte("z"), s)
-				bulkMemtableMust(testState, e)
+				if e != nil {
+					l.ReleaseSnapshot(s)
+					testState.t.Error(e)
+					return
+				}
 				if pa != pz || !bytes.Equal(a, z) {
-					testState.t.Fatalf("%v", "partially published bulk group")
+					l.ReleaseSnapshot(s)
+					testState.t.Error("partially published bulk group")
+					return
 				}
 				l.ReleaseSnapshot(s)
 			}

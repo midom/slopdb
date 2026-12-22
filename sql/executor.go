@@ -261,6 +261,9 @@ func NewSchemaWithOptions(lsm *storage.LSMTree, pageSize int, opt *storage.Optio
 // NewReplicaSchemaAtSnapshot loads metadata from an externally pinned native
 // snapshot without migrations, repair or any other storage writes.
 func NewReplicaSchemaAtSnapshot(lsm *storage.LSMTree, snapshot uint64, opt *storage.Options) (*Schema, error) {
+	if lsm == nil {
+		return nil, fmt.Errorf("nil storage engine")
+	}
 	if !lsm.ReplicaMode() {
 		return nil, fmt.Errorf("historical catalog loading requires replica storage")
 	}
@@ -273,6 +276,9 @@ func NewReplicaSchemaAtSnapshot(lsm *storage.LSMTree, snapshot uint64, opt *stor
 }
 
 func newSchemaWithOptions(lsm *storage.LSMTree, pageSize int, opt *storage.Options, snapshot *uint64) (*Schema, error) {
+	if lsm == nil {
+		return nil, fmt.Errorf("nil storage engine")
+	}
 	if opt == nil {
 		opt = storage.DefaultOptions()
 	}
@@ -297,14 +303,12 @@ func newSchemaWithOptions(lsm *storage.LSMTree, pageSize int, opt *storage.Optio
 		s.statementSnapshot, s.statementActive = *snapshot, true
 		defer func() { s.statementActive = false }()
 	}
-	if opt != nil {
-		if opt.QueryMemoryBytes < 0 {
-			return nil, fmt.Errorf("query memory budget must not be negative")
-		}
-		s.queryMemoryBytes, s.queryTempDir = opt.QueryMemoryBytes, opt.QueryTempDir
-		s.disableAutoIncrementPersistence = opt.DisableAutoIncrementPersistence
-		s.enableAutoIncrementGroupCommit = !opt.DisableWAL && !opt.DisableWALSync
+	if opt.QueryMemoryBytes < 0 {
+		return nil, fmt.Errorf("query memory budget must not be negative")
 	}
+	s.queryMemoryBytes, s.queryTempDir = opt.QueryMemoryBytes, opt.QueryTempDir
+	s.disableAutoIncrementPersistence = opt.DisableAutoIncrementPersistence
+	s.enableAutoIncrementGroupCommit = !opt.DisableWAL && !opt.DisableWALSync
 	if snapshot == nil {
 		if err := cleanupTemporaryRange(lsm); err != nil {
 			return nil, err
@@ -339,14 +343,25 @@ func newSchemaWithOptions(lsm *storage.LSMTree, pageSize int, opt *storage.Optio
 			return nil, err
 		}
 	}
-	s.loadAutoincMax()
+	if err := s.loadAutoincMax(); err != nil {
+		return nil, err
+	}
 	if err := s.loadUnsignedAutoinc(); err != nil {
 		return nil, err
 	}
-	s.loadStats()
-	s.loadDistributions()
-	s.loadUserVersion()
+	if err := s.loadStats(); err != nil {
+		return nil, err
+	}
+	if err := s.loadDistributions(); err != nil {
+		return nil, err
+	}
+	if err := s.loadUserVersion(); err != nil {
+		return nil, err
+	}
 	if err := s.initializeObjectIDs(); err != nil {
+		return nil, err
+	}
+	if err := s.upgradeCollationKeys(opt.Replica); err != nil {
 		return nil, err
 	}
 	if !opt.Replica {
@@ -382,7 +397,13 @@ func (s *Schema) loadSchema() error {
 	if err := json.Unmarshal(data, &s.tables); err != nil {
 		return err
 	}
-	for _, info := range s.tables {
+	if s.tables == nil {
+		return fmt.Errorf("invalid null table catalog")
+	}
+	for name, info := range s.tables {
+		if info == nil {
+			return fmt.Errorf("invalid null table metadata for %s", name)
+		}
 		if info.DefaultCollation != "" {
 			if _, err := ParseCollation(string(info.DefaultCollation)); err != nil {
 				return fmt.Errorf("invalid stored table collation on %s: %w", info.Name, err)
@@ -486,12 +507,28 @@ func (s *Schema) saveSchema() error {
 	return s.write([]byte(schemaPrefix), data)
 }
 
-func (s *Schema) loadAutoincMax() {
-	data, ok, err := s.schemaGet([]byte(autoincPrefix))
-	if err != nil || !ok {
-		return
+func (s *Schema) loadCatalogJSON(key string, target any) (bool, error) {
+	data, found, err := s.schemaGet([]byte(key))
+	if err != nil {
+		return false, fmt.Errorf("read catalog %q: %w", key, err)
 	}
-	json.Unmarshal(data, &s.autoincMax)
+	if !found {
+		return false, nil
+	}
+	if err := json.Unmarshal(data, target); err != nil {
+		return false, fmt.Errorf("decode catalog %q: %w", key, err)
+	}
+	return true, nil
+}
+
+func (s *Schema) loadAutoincMax() error {
+	if _, err := s.loadCatalogJSON(autoincPrefix, &s.autoincMax); err != nil {
+		return err
+	}
+	if s.autoincMax == nil {
+		return fmt.Errorf("invalid null autoincrement catalog")
+	}
+	return nil
 }
 
 func (s *Schema) saveAutoincMax() error {
@@ -789,12 +826,14 @@ func (s *Schema) DropTable(stmt *DropTableStmt) error {
 	return s.saveSchema()
 }
 
-func (s *Schema) loadStats() {
-	data, ok, err := s.schemaGet([]byte(statsPrefix))
-	if err != nil || !ok {
-		return
+func (s *Schema) loadStats() error {
+	if _, err := s.loadCatalogJSON(statsPrefix, &s.stats); err != nil {
+		return err
 	}
-	json.Unmarshal(data, &s.stats)
+	if s.stats == nil {
+		return fmt.Errorf("invalid null statistics catalog")
+	}
+	return nil
 }
 
 func (s *Schema) saveStats() error {
@@ -808,12 +847,16 @@ func (s *Schema) saveStats() error {
 	return s.write([]byte(statsPrefix), data)
 }
 
-func (s *Schema) loadUserVersion() {
+func (s *Schema) loadUserVersion() error {
 	data, ok, err := s.schemaGet([]byte(versionPrefix))
-	if err != nil || !ok || len(data) < 8 {
-		return
+	if err != nil || !ok {
+		return err
+	}
+	if len(data) != 8 {
+		return fmt.Errorf("invalid user_version metadata length %d", len(data))
 	}
 	s.userVersion = int64(binary.LittleEndian.Uint64(data))
+	return nil
 }
 
 func (s *Schema) saveUserVersion() error {
@@ -1665,7 +1708,13 @@ func (s *Schema) loadViews() error {
 	if err := json.Unmarshal(data, &s.views); err != nil {
 		return err
 	}
-	for _, vi := range s.views {
+	if s.views == nil {
+		return fmt.Errorf("invalid null view catalog")
+	}
+	for name, vi := range s.views {
+		if vi == nil || vi.SQL == "" {
+			return fmt.Errorf("invalid persisted view %q", name)
+		}
 		if !vi.DefinitionDialect.valid() {
 			return fmt.Errorf("invalid definition dialect for view %q", vi.Name)
 		}
@@ -1708,9 +1757,31 @@ func (s *Schema) loadTriggers() error {
 	if err := json.Unmarshal(data, &s.triggers); err != nil {
 		return err
 	}
-	for _, tr := range s.triggers {
+	if s.triggers == nil {
+		return fmt.Errorf("invalid null trigger catalog")
+	}
+	for name, tr := range s.triggers {
+		if tr == nil {
+			return fmt.Errorf("invalid null trigger metadata for %s", name)
+		}
 		if !tr.DefinitionDialect.valid() {
 			return fmt.Errorf("invalid definition dialect for trigger %q", tr.Name)
+		}
+		if tr.When != "" {
+			if _, err := parseExpr(tr.When); err != nil {
+				return fmt.Errorf("invalid persisted trigger condition %q: %w", name, err)
+			}
+		}
+		for _, body := range tr.Body {
+			parsed, err := Parse(body)
+			if err != nil || len(parsed) != 1 {
+				return fmt.Errorf("invalid persisted trigger body %q: %v", name, err)
+			}
+			switch parsed[0].(type) {
+			case *SelectStmt, *InsertStmt, *UpdateStmt, *DeleteStmt:
+			default:
+				return fmt.Errorf("unsupported persisted trigger statement %q", name)
+			}
 		}
 	}
 	return nil
@@ -2099,6 +2170,13 @@ func (s *Schema) Commit() error {
 		batch = append(batch, storage.Mutation{Key: w.key, Value: w.value, Delete: w.del})
 	}
 	currentState := s.captureState()
+	if changed && persistent {
+		data, err := json.Marshal(currentCollationKeyVersion())
+		if err != nil {
+			return err
+		}
+		batch = append(batch, storage.Mutation{Key: []byte(collationKeyVersionPrefix), Value: data})
+	}
 	for _, meta := range []struct {
 		key    string
 		value  any
@@ -2675,6 +2753,14 @@ func (s *Schema) loadIndexes() error {
 	if err := json.Unmarshal(data, &s.indexes); err != nil {
 		return err
 	}
+	if s.indexes == nil {
+		return fmt.Errorf("invalid null index catalog")
+	}
+	for name, index := range s.indexes {
+		if index == nil {
+			return fmt.Errorf("invalid null index metadata for %s", name)
+		}
+	}
 	return nil
 }
 
@@ -2946,8 +3032,7 @@ func renameViewSelect(sel *SelectStmt, table, newTable, oldCol, newCol, operatio
 		changed = true
 	}
 	direct := len(qualifiers) > 0
-	var rewrite func(Expression) Expression
-	rewrite = func(expr Expression) Expression {
+	rewrite := func(expr Expression) Expression {
 		result, _ := mapExpression(expr, func(e Expression) (Expression, bool, error) {
 			switch x := e.(type) {
 			case *ColumnRefExpr:
@@ -4445,11 +4530,21 @@ func (s *Schema) validateQueryUncached(stmt *SelectStmt, info *TableInfo) error 
 	for _, jc := range stmt.Joins {
 		var defs []ColumnDef
 		if jc.Subquery != nil {
-			rs, err := s.Select(jc.Subquery)
+			// Validation needs names and types, never query results. Executing
+			// here consumes volatile expressions and can acquire row locks before
+			// the outer statement is known to be valid.
+			scope := cteScopeColumns(s.cteScope)
+			for name, value := range s.outerRow {
+				column := value.LogicalType().Column()
+				column.Name, column.NotNull = name, !value.Null
+				scope["\x00outer"] = append(scope["\x00outer"], column)
+			}
+			var err error
+			defs, err = s.describeStatement(jc.Subquery, scope, 0)
 			if err != nil {
 				return err
 			}
-			defs = rs.Columns
+			uniqueResultColumns(defs, nil)
 		} else if jt, ok := s.tables[jc.Table]; ok {
 			defs = jt.Columns
 		} else if vi, ok := s.views[jc.Table]; ok {
@@ -4889,7 +4984,7 @@ func (s *Schema) selectInto(stmt *SelectStmt, dst *ResultSet) (result *ResultSet
 			}
 
 			if !stmt.SelectAll || !groupingValidated {
-				rs.Columns, exprCols, duplicateProjection = s.selectProjection(stmt, info)
+				rs.Columns, exprCols, _ = s.selectProjection(stmt, info)
 			}
 			if !groupingValidated {
 				if err := s.validateGrouping(stmt, info, rs.Columns); err != nil {
@@ -7010,7 +7105,7 @@ func (s *Schema) evalBinary(e *BinaryExpr, row map[string]Value) (Value, error) 
 			}
 			membership := s.membership(rs)
 			found := membership.values[string(s.appendEqualityKey(nil, lv))]
-			if s.expressionMySQL() {
+			if s.expressionMySQL() || membership.pairwise || membershipNeedsPairwise(lv) {
 				found = false
 				for _, candidate := range rs.Rows {
 					v := candidate[rs.Columns[0].Name]

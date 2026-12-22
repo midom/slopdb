@@ -3,7 +3,6 @@ package storage
 import (
 	"fmt"
 	"math"
-	"os"
 	"time"
 )
 
@@ -138,5 +137,3 @@ func DefaultOptions() *Options {
 func (o *Options) levelSizeMultiplier(level int) int64 {
 	return o.BaseLevelSize * int64(math.Pow(10, float64(level-1)))
 }
-
-var _ = os.O_CREATE

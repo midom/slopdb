@@ -127,7 +127,7 @@ func (d *Database) migrateLegacyMySQLDatabase(ctx context.Context, name string) 
 		return err
 	}
 	defer source.Close()
-	sourceCollation, err := source.Exec("PRAGMA collation")
+	sourceCollation, err := source.ExecContext(ctx, "PRAGMA collation")
 	if err != nil {
 		return err
 	}
@@ -144,7 +144,7 @@ func (d *Database) migrateLegacyMySQLDatabase(ctx context.Context, name string) 
 			return err
 		}
 	}
-	session, err := d.NewSession()
+	session, err := d.NewSessionContext(ctx)
 	if err != nil {
 		return err
 	}

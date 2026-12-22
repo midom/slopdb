@@ -100,18 +100,10 @@ func (s *Schema) AlterTable(a *AlterTableStmt) error {
 		return s.renameIndex(idx.Name, a.NewColName)
 	}
 	if a.Operation == "RENAME_CONSTRAINT" {
-		for i := range info.Constraints {
-			if info.Constraints[i].Name == a.NewColName {
-				return fmt.Errorf("constraint %s already exists", a.NewColName)
-			}
+		if err := s.renameTableConstraint(info, a.OldColName, a.NewColName); err != nil {
+			return err
 		}
-		for i := range info.Constraints {
-			if info.Constraints[i].Name == a.OldColName {
-				info.Constraints[i].Name = a.NewColName
-				return s.saveSchema()
-			}
-		}
-		return fmt.Errorf("constraint %s does not exist", a.OldColName)
+		return s.saveSchema()
 	}
 	column := func(name string) (*ColumnDef, error) {
 		for i := range info.Columns {
@@ -189,6 +181,7 @@ func (s *Schema) AlterTable(a *AlterTableStmt) error {
 		}
 		lengthOnly := a.Column != nil && a.Column.ColType == col.ColType &&
 			(col.ColType == ColText || col.ColType == ColBlob) &&
+			!col.FixedBinary && !a.Column.FixedBinary &&
 			a.Column.Length > 0 && a.Using == nil &&
 			!(a.Column.Binary && !col.Binary)
 		if a.AllowExisting && (!lengthOnly || (col.Length > 0 && a.Column.Length >= col.Length)) {
