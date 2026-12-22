@@ -173,8 +173,19 @@ func (s *Schema) describeStatement(stmt Statement, outer map[string][]ColumnDef,
 					cols[i].NotNull = false
 				}
 			}
+			shared := make(map[string]ColumnDef)
+			for _, col := range cols {
+				if containsColumn(j.Using, col.Name) || j.Type == "NATURAL" {
+					if previous, ok := env[col.Name]; ok {
+						shared[col.Name] = previous
+					}
+				}
+			}
 			describeEnv(cols, j.Table, j.Alias, env)
-			all = append(all, cols...)
+			for name, col := range shared {
+				env[name] = col
+			}
+			all = appendJoinColumnDefs(all, cols, j)
 		}
 		for _, c := range scope["\x00outer"] {
 			if _, exists := env[c.Name]; !exists {
