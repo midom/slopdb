@@ -168,7 +168,7 @@ func (s *Schema) StartOnlineIndex(stmt *CreateIndexStmt) (*OnlineIndexBuild, err
 		return nil, err
 	}
 	if idx.Fulltext {
-		idx.FulltextVersion = fulltextIndexVersion
+		idx.FulltextVersion = fulltextVersionForIndex(idx)
 	}
 	if err := validateFulltextIndex(info, idx); err != nil {
 		log.Close()

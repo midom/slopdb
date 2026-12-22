@@ -131,7 +131,7 @@ func (s *Schema) prepareInlineIndexes(table string, stmt *CreateTableStmt) ([]*I
 			return nil, err
 		}
 		if idx.Fulltext {
-			idx.FulltextVersion = fulltextIndexVersion
+			idx.FulltextVersion = fulltextVersionForIndex(idx)
 		}
 		if err := validateFulltextIndex(&TableInfo{Columns: stmt.Columns}, idx); err != nil {
 			return nil, err

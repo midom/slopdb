@@ -1,0 +1,24 @@
+{
+  "documents": [
+    {"id": 1, "title": "Barack Obama", "body": "Barack Obama served as the forty-fourth president. Joe Biden was his vice president."},
+    {"id": 2, "title": "Joe Biden", "body": "Joe Biden served as the forty-sixth president. Earlier he was vice president to Barack Obama."},
+    {"id": 3, "title": "Obama and Biden administration", "body": "Obama Biden worked together in the administration. Obama Biden relations during two presidential terms."},
+    {"id": 4, "title": "Obama", "body": "Redirect to Barack Obama."},
+    {"id": 5, "title": "2008 United States presidential election", "body": "Barack Obama selected Joe Biden as his running mate for the 2008 election."},
+    {"id": 6, "title": "Unrelated archive index", "body": "Obama Obama Obama Biden Biden Biden miscellaneous archival boilerplate and links. ", "repeat": 100},
+    {"id": 7, "title": "Vice presidency of Joe Biden", "body": "Biden worked with Obama on policy. The office served two terms."},
+    {"id": 8, "title": "Barack Obama bibliography", "body": "Bibliography of books and speeches by Barack Obama."},
+    {"id": 9, "title": "National parks", "body": "A directory of historical trails and parks."},
+    {"id": 10, "title": "Obama Biden timeline", "body": "Timeline of Obama Biden public appearances, joint visits, policy speeches, and election events."},
+    {"id": 11, "title": "Biden", "body": "Redirect to Joe Biden."},
+    {"id": 12, "title": "Family of Barack Obama", "body": "Obama family biographies and family history."},
+    {"id": 13, "title": "Senate career of Joe Biden", "body": "Biden's committee assignments and Senate career."}
+  ],
+  "queries": [
+    {"term": "obama", "exact": 1, "grades": {"1": 3, "2": 1, "3": 1, "4": 2, "5": 1, "7": 1, "8": 2, "10": 1, "12": 2}},
+    {"term": "biden", "exact": 2, "grades": {"1": 1, "2": 3, "3": 1, "5": 1, "7": 2, "10": 1, "11": 2, "13": 2}},
+    {"term": "obama biden", "exact": 0, "grades": {"1": 2, "2": 2, "3": 3, "4": 1, "5": 2, "7": 2, "10": 3, "11": 1}},
+    {"term": "barack obama", "exact": 1, "grades": {"1": 3, "2": 1, "3": 1, "4": 2, "5": 1, "7": 1, "8": 2, "10": 1, "12": 2}},
+    {"term": "joe biden", "exact": 2, "grades": {"1": 1, "2": 3, "3": 1, "5": 1, "7": 2, "10": 1, "11": 2, "13": 2}}
+  ]
+}

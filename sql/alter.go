@@ -689,7 +689,7 @@ func (s *Schema) alterIndex(a *AlterTableStmt) error {
 		return nil
 	}
 	if idx.Fulltext {
-		idx.FulltextVersion = fulltextIndexVersion
+		idx.FulltextVersion = fulltextVersionForIndex(idx)
 	}
 	prefix := []byte(idx.storagePrefix())
 	it := s.newIteratorSeek(prefix)

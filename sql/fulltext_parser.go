@@ -3,6 +3,7 @@ package sql
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -46,7 +47,21 @@ func (p *Parser) parseFullTextConfig() (*FullTextConfig, error) {
 			} else {
 				c.MaxTokenLength = int(n)
 			}
-		case "tokenizer", "normalization", "stopword_mode", "stopwords", "ranking":
+		case "bm25_b", "bm25_k1":
+			if p.cur.Type != TokInt && p.cur.Type != TokFloat {
+				return nil, fmt.Errorf("full-text option %s requires a number", key)
+			}
+			value, err := strconv.ParseFloat(p.cur.Value, 64)
+			if err != nil || math.IsNaN(value) || key == "bm25_k1" && value <= 0 {
+				return nil, fmt.Errorf("invalid full-text option %s", key)
+			}
+			p.advance()
+			if key == "bm25_b" {
+				c.BM25B = &value
+			} else {
+				c.BM25K1 = value
+			}
+		case "tokenizer", "normalization", "stopword_mode", "stopwords", "ranking", "field_weights":
 			if p.cur.Type != TokString {
 				return nil, fmt.Errorf("full-text option %s requires a quoted string", key)
 			}
@@ -61,6 +76,10 @@ func (p *Parser) parseFullTextConfig() (*FullTextConfig, error) {
 				c.StopwordMode = value
 			case "ranking":
 				c.Ranking = value
+			case "field_weights":
+				if err := json.Unmarshal([]byte(value), &c.FieldWeights); err != nil {
+					return nil, fmt.Errorf("full-text field weights require a JSON number array: %w", err)
+				}
 			case "stopwords":
 				if err := json.Unmarshal([]byte(value), &c.Stopwords); err != nil {
 					return nil, fmt.Errorf("full-text stopwords require a JSON string array: %w", err)
@@ -88,5 +107,13 @@ func formatFullTextConfig(c *FullTextConfig) string {
 	if c.Stopwords == nil {
 		words = []byte("[]")
 	}
-	return fmt.Sprintf(" WITH (tokenizer=%s, normalization=%s, min_token_length=%d, max_token_length=%d, stopword_mode=%s, stopwords=%s, ranking=%s)", quote(c.Tokenizer), quote(c.Normalization), c.MinTokenLength, c.MaxTokenLength, quote(c.StopwordMode), quote(string(words)), quote(c.Ranking))
+	opts := fmt.Sprintf(" WITH (tokenizer=%s, normalization=%s, min_token_length=%d, max_token_length=%d, stopword_mode=%s, stopwords=%s, ranking=%s", quote(c.Tokenizer), quote(c.Normalization), c.MinTokenLength, c.MaxTokenLength, quote(c.StopwordMode), quote(string(words)), quote(c.Ranking))
+	if c.Ranking == "bm25f" {
+		if len(c.FieldWeights) > 0 {
+			weights, _ := json.Marshal(c.FieldWeights)
+			opts += ", field_weights=" + quote(string(weights))
+		}
+		opts += fmt.Sprintf(", bm25_b=%g, bm25_k1=%g", *c.BM25B, c.BM25K1)
+	}
+	return opts + ")"
 }

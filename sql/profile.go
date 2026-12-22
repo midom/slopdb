@@ -50,6 +50,7 @@ type OperatorProfile struct {
 	RowsExamined         int64   `json:"rows_examined"`
 	IndexEntriesExamined int64   `json:"index_entries_examined"`
 	RowsReturned         int64   `json:"rows_returned"`
+	PeakBufferedRows     int64   `json:"peak_buffered_rows,omitempty"`
 	PointLookups         int64   `json:"point_lookups"`
 	BytesRead            int64   `json:"bytes_read"`
 	ElapsedMS            float64 `json:"elapsed_ms"`
@@ -283,7 +284,7 @@ func (s *Schema) appendProfileResult(rs *ResultSet) {
 		{Name: "bytes_read", ColType: ColInteger}, {Name: "elapsed_ms", ColType: ColReal},
 		{Name: "spill_rows_read", ColType: ColInteger}, {Name: "spill_bytes", ColType: ColInteger}, {Name: "spill_runs", ColType: ColInteger}, {Name: "memory_limit_bytes", ColType: ColInteger},
 		{Name: "lock_wait_ms", ColType: ColReal}, {Name: "process_allocated_bytes", ColType: ColInteger},
-		{Name: "process_allocations", ColType: ColInteger},
+		{Name: "process_allocations", ColType: ColInteger}, {Name: "peak_buffered_rows", ColType: ColInteger},
 	}
 	rs.Columns = append(rs.Columns, fields...)
 	for _, row := range rs.Rows {
@@ -306,6 +307,7 @@ func (s *Schema) appendProfileResult(rs *ResultSet) {
 		row["rows_examined"] = NewIntValue(op.RowsExamined)
 		row["index_entries_examined"] = NewIntValue(op.IndexEntriesExamined)
 		row["rows_returned"] = NewIntValue(op.RowsReturned)
+		row["peak_buffered_rows"] = NewIntValue(op.PeakBufferedRows)
 		row["point_lookups"] = NewIntValue(op.PointLookups)
 		row["bytes_read"] = NewIntValue(op.BytesRead)
 		row["elapsed_ms"] = NewRealValue(op.ElapsedMS)

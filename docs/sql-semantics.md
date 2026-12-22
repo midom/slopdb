@@ -247,9 +247,37 @@ SELECT id FROM docs WHERE FULLTEXT_MATCH(body,'go') > 0;
 Options include `tokenizer` (`unicode` or `whitespace`), `normalization`
 (`fold`, `lower`, `none`), minimum/maximum token lengths, `stopword_mode`
 (`legacy`, `none`, `custom`), a JSON array of stopwords and `ranking`
-(`tf_idf`, `term_frequency`). Index maintenance, search, phrase verification,
+(`tf_idf`, `term_frequency`, `bm25f`). Index maintenance, search, phrase verification,
 rebuilds, online builds and copied schemas use that same recorded configuration,
 regardless of the querying session dialect. Existing indexes without a config
 keep their original 4–84 character bounds, folding, legacy stopwords and TF-IDF.
 MySQL MATCH/AGAINST remains a syntax adapter over this engine. PostgreSQL
 TSVECTOR/TSQUERY, language dictionaries and stemming are not implied.
+
+Natural-language search matches any indexed query term. Simple reads and
+one-to-one integer primary-key joins can merge postings directly. When a
+relevance score is requested, TF-IDF and term-frequency ranking use the
+occurrence counts in the postings. Boolean groups, prefixes and phrases
+continue to verify the document. Ranked queries can use either a projected
+score alias or the same MATCH expression directly in ORDER BY.
+
+To opt in to field-aware ranking, create a separate index or replace the
+existing full-text index over those columns.
+
+```sql
+CREATE FULLTEXT INDEX wiki_search ON documents(title, body) WITH (
+  min_token_length=1, ranking='bm25f',
+  field_weights='[3,1]', bm25_b=0.75, bm25_k1=1.2
+);
+```
+
+The weights follow the index column order. By default the first field has
+weight 3 and the others have weight 1. BM25F normalizes term frequency by
+field length, applies saturation, and gives bounded boosts for matching
+multiple distinct terms and for nearby terms within the same field. The
+`bm25_b` parameter is between 0 and 1. Field weights and `bm25_k1` must be
+positive and at most 100. Boolean matching keeps its existing scoring rules.
+
+An opt-in BM25F index uses version 2 document markers with field lengths.
+Existing TF-IDF and term-frequency indexes retain their version 1 format.
+Use a v2-capable build on every replica before creating a BM25F index.

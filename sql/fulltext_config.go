@@ -3,6 +3,7 @@ package sql
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"sort"
@@ -19,14 +20,17 @@ import (
 // are normalized, copied and persisted with the index; changing session dialect
 // never changes the interpretation of existing posting keys.
 type FullTextConfig struct {
-	Version        int      `json:"version,omitempty"`
-	Tokenizer      string   `json:"tokenizer,omitempty"`     // unicode or whitespace
-	Normalization  string   `json:"normalization,omitempty"` // fold, lower or none
-	MinTokenLength int      `json:"min_token_length,omitempty"`
-	MaxTokenLength int      `json:"max_token_length,omitempty"`
-	StopwordMode   string   `json:"stopword_mode,omitempty"` // legacy, none or custom
-	Stopwords      []string `json:"stopwords,omitempty"`
-	Ranking        string   `json:"ranking,omitempty"` // tf_idf or term_frequency
+	Version        int       `json:"version,omitempty"`
+	Tokenizer      string    `json:"tokenizer,omitempty"`     // unicode or whitespace
+	Normalization  string    `json:"normalization,omitempty"` // fold, lower or none
+	MinTokenLength int       `json:"min_token_length,omitempty"`
+	MaxTokenLength int       `json:"max_token_length,omitempty"`
+	StopwordMode   string    `json:"stopword_mode,omitempty"` // legacy, none or custom
+	Stopwords      []string  `json:"stopwords,omitempty"`
+	Ranking        string    `json:"ranking,omitempty"` // tf_idf, term_frequency or bm25f
+	FieldWeights   []float64 `json:"field_weights,omitempty"`
+	BM25B          *float64  `json:"bm25_b,omitempty"`
+	BM25K1         float64   `json:"bm25_k1,omitempty"`
 	analysis       *fullTextAnalyzer
 }
 
@@ -56,7 +60,12 @@ func cloneFullTextConfig(input *FullTextConfig) (*FullTextConfig, error) {
 	}
 	c := *input
 	c.analysis = nil
-	c.Stopwords = append([]string(nil), input.Stopwords...)
+	c.Stopwords = slices.Clone(input.Stopwords)
+	c.FieldWeights = slices.Clone(input.FieldWeights)
+	if c.BM25B != nil {
+		b := *c.BM25B
+		c.BM25B = &b
+	}
 	if c.Version == 0 {
 		c.Version = 1
 	}
@@ -106,7 +115,31 @@ func cloneFullTextConfig(input *FullTextConfig) (*FullTextConfig, error) {
 	if c.Ranking == "" {
 		c.Ranking = "tf_idf"
 	}
-	if c.Ranking != "tf_idf" && c.Ranking != "term_frequency" {
+	switch c.Ranking {
+	case "tf_idf", "term_frequency":
+		if len(c.FieldWeights) != 0 || c.BM25B != nil || c.BM25K1 != 0 {
+			return nil, fmt.Errorf("field weights and BM25 parameters require bm25f ranking")
+		}
+	case "bm25f":
+		if c.BM25B == nil {
+			b := 0.75
+			c.BM25B = &b
+		}
+		if c.BM25K1 == 0 {
+			c.BM25K1 = 1.2
+		}
+		if b := *c.BM25B; math.IsNaN(b) || b < 0 || b > 1 {
+			return nil, fmt.Errorf("full-text bm25_b must be between 0 and 1")
+		}
+		if c.BM25K1 < 0 || c.BM25K1 > 100 || math.IsNaN(c.BM25K1) {
+			return nil, fmt.Errorf("full-text bm25_k1 must be positive and at most 100")
+		}
+		for _, weight := range c.FieldWeights {
+			if weight <= 0 || weight > 100 || math.IsNaN(weight) {
+				return nil, fmt.Errorf("full-text field weights must be positive and at most 100")
+			}
+		}
+	default:
 		return nil, fmt.Errorf("unsupported full-text ranking %q", c.Ranking)
 	}
 	a := &fullTextAnalyzer{config: c, stopwords: map[string]bool{}}
@@ -314,5 +347,10 @@ func copyFullTextConfig(input *FullTextConfig) *FullTextConfig {
 	}
 	copy := *input
 	copy.Stopwords = slices.Clone(input.Stopwords)
+	copy.FieldWeights = slices.Clone(input.FieldWeights)
+	if input.BM25B != nil {
+		b := *input.BM25B
+		copy.BM25B = &b
+	}
 	return &copy
 }

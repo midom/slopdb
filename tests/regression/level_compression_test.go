@@ -160,10 +160,13 @@ func levelCompressionBackground(testState *regressionEnv) {
 		levelCompressionCheck(testState, time.Now().Before(deadline), "background L1 compaction timed out")
 		time.Sleep(time.Millisecond * 10)
 	}
-	levelCompressionCheckLevels(testState, l, dir, 0, 2)
+	// A live Stats inventory can contain files retired by the next background
+	// compaction before the test opens them. Inspect the durable levels after
+	// Close has joined the background workers.
 	levelCompressionMust(testState, l.Close())
 	l, err = testState.openStorage(dir, nil)
 	levelCompressionMust(testState, err)
+	levelCompressionCheck(testState, l.Stats().Levels[1].FileCount > 0, "background L1 files did not persist")
 	levelCompressionCheckLevels(testState, l, dir, 0, 2)
 	for i := 0; i < 8; i++ {
 		got, ok, err := l.Get([]byte(fmt.Sprintf("k%03d", i)))

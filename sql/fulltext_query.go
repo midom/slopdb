@@ -45,6 +45,9 @@ func validateFulltextIndex(info *TableInfo, idx *IndexInfo) error {
 	if _, err := fullTextAnalyzerForIndex(idx); err != nil {
 		return err
 	}
+	if idx.FullTextConfig != nil && len(idx.FullTextConfig.FieldWeights) != 0 && len(idx.FullTextConfig.FieldWeights) != len(idx.columnNames()) {
+		return fmt.Errorf("FULLTEXT field_weights must match the index column count")
+	}
 	if idx.IsUnique {
 		return fmt.Errorf("FULLTEXT indexes cannot be UNIQUE")
 	}
@@ -171,11 +174,13 @@ type fulltextTerm struct {
 	children         []fulltextTerm
 }
 type fulltextQuery struct {
-	terms     []fulltextTerm
-	boolean   bool
-	analysis  *fullTextAnalyzer
-	docs      int64
-	frequency map[string]int64
+	terms        []fulltextTerm
+	boolean      bool
+	analysis     *fullTextAnalyzer
+	docs         int64
+	frequency    map[string]int64
+	corpusReady  bool
+	fieldLengths []float64
 }
 
 func (q *fulltextQuery) indexed(word string) bool            { return q.analysis.indexed(word) }
@@ -351,7 +356,7 @@ func scoreBooleanFulltext(terms []fulltextTerm, words []string, q *fulltextQuery
 // Fulltext scoring uses snapshot-safe inverted posting statistics and verifies
 // candidate document tokens without scanning other table rows.
 func (s *Schema) compiledFulltextQuery(f *FuncCallExpr, binding fulltextBinding, row map[string]Value) (*fulltextQuery, error) {
-	if binding.index.FulltextVersion != fulltextIndexVersion {
+	if binding.index.FulltextVersion != fulltextVersionForIndex(binding.index) {
 		return nil, fmt.Errorf("FULLTEXT index %s requires rebuild", binding.index.Name)
 	}
 	queryValue, err := s.evalExpr(f.Args[len(f.Args)-2], row)
@@ -374,6 +379,10 @@ func (s *Schema) compiledFulltextQuery(f *FuncCallExpr, binding fulltextBinding,
 			return nil, e
 		}
 		q = &fulltextQuery{boolean: mode == "BOOLEAN", analysis: analysis, frequency: map[string]int64{}}
+		finish := s.ProfileOperator("FulltextQueryAnalyzer", binding.table.Name)
+		if finish != nil {
+			defer finish(1, 1, nil)
+		}
 		if q.boolean {
 			q.terms, err = parseBooleanFulltext(text, q)
 		} else {
@@ -392,11 +401,6 @@ func (s *Schema) compiledFulltextQuery(f *FuncCallExpr, binding fulltextBinding,
 		}
 		if err != nil {
 			return nil, err
-		}
-		if !q.boolean && len(q.terms) > 0 && q.analysis.config.Ranking == "tf_idf" {
-			if err = s.fulltextCorpus(q, binding); err != nil {
-				return nil, err
-			}
 		}
 		if s.fulltextQueries == nil {
 			s.fulltextQueries = map[string]*fulltextQuery{}
@@ -429,6 +433,20 @@ func (s *Schema) evalFulltext(f *FuncCallExpr, row map[string]Value) (Value, err
 	if q == nil {
 		return NewNullValue(), nil
 	}
+	if !q.boolean && len(q.terms) == 0 {
+		return NewRealValue(0), nil
+	}
+	if err := s.ensureFulltextCorpus(q, binding); err != nil {
+		return NewNullValue(), err
+	}
+	if !q.boolean && binding.index.FulltextVersion == fieldFulltextIndexVersion {
+		score, err := s.scoreFulltextFields(q, binding, f, row)
+		return NewRealValue(score), err
+	}
+	finish := s.ProfileOperator("FulltextDocumentAnalyzer", binding.table.Name)
+	if finish != nil {
+		defer finish(1, 1, nil)
+	}
 	var words []string
 	for _, expr := range f.Args[:len(f.Args)-2] {
 		v, err := s.evalExpr(expr, row)
@@ -453,49 +471,74 @@ func (s *Schema) evalFulltext(f *FuncCallExpr, row map[string]Value) (Value, err
 	}
 	score := 0.0
 	for _, term := range q.terms {
-		n := fulltextTermHits(term, words, q)
-		if n == 0 {
-			continue
-		}
-		if q.analysis.config.Ranking == "term_frequency" {
-			score += float64(n)
-			continue
-		}
-		df := q.frequency[term.words[0]]
-		idf := math.Log10(float64(q.docs+1) / float64(df+1))
-		if idf == 0 {
-			idf = 1e-9
-		}
-		score += float64(n) * idf * idf
+		score += q.termScore(term.words[0], uint64(fulltextTermHits(term, words, q)))
 	}
 	return NewRealValue(score), nil
+}
+
+func (q *fulltextQuery) termScore(word string, count uint64) float64 {
+	if count == 0 || q.analysis.config.Ranking == "term_frequency" {
+		return float64(count)
+	}
+	idf := math.Log10(float64(q.docs+1) / float64(q.frequency[word]+1))
+	if idf == 0 {
+		idf = 1e-9
+	}
+	return float64(count) * idf * idf
+}
+
+func (s *Schema) ensureFulltextCorpus(q *fulltextQuery, b fulltextBinding) error {
+	if q.corpusReady || q.boolean || len(q.terms) == 0 || q.analysis.config.Ranking == "term_frequency" {
+		return nil
+	}
+	if err := s.fulltextCorpus(q, b); err != nil {
+		return err
+	}
+	q.corpusReady = true
+	return nil
 }
 
 // Corpus counts and document frequencies come entirely from the inverted
 // index. Only a transaction's overwritten rows need residual revalidation when
 // a repeatable-read snapshot still contains their historical posting entries.
-func (s *Schema) fulltextCorpus(q *fulltextQuery, b fulltextBinding) error {
+func (s *Schema) countFulltextDocuments(q *fulltextQuery, b fulltextBinding) error {
 	prefix := fulltextDocumentPrefix(b.index)
-	it := s.newRangeIterator(prefix, prefixSuccessor(prefix), false)
+	it := s.newBorrowedRangeReader(prefix, prefixSuccessor(prefix), false, "FulltextCorpus")
+	defer it.Close()
+	fieldAware := b.index.FulltextVersion == fieldFulltextIndexVersion
+	var lengths []uint64
+	if fieldAware {
+		lengths = make([]uint64, len(b.index.columnNames()))
+		q.fieldLengths = make([]float64, len(lengths))
+	}
 	for ; it.Valid(); it.Next() {
 		if err := s.checkInterrupt(); err != nil {
-			it.Close()
 			return err
-		}
-		_, n := binary.Uvarint(it.Value())
-		if n <= 0 || n != len(it.Value()) {
-			it.Close()
-			return fmt.Errorf("malformed FULLTEXT document marker")
 		}
 		key := it.Key().UserKey[len(prefix):]
 		if pos, ok := s.txLatest[string(key)]; ok && s.txWrites[pos].del {
 			continue
 		}
+		if fieldAware {
+			if err := fulltextMarkerLengths(it.Value(), lengths); err != nil {
+				return err
+			}
+			for i, length := range lengths {
+				q.fieldLengths[i] += float64(length)
+			}
+		} else {
+			_, n := binary.Uvarint(it.Value())
+			if n <= 0 || n != len(it.Value()) {
+				return fmt.Errorf("malformed FULLTEXT document marker")
+			}
+		}
 		q.docs++
 	}
-	err := storage.IteratorError(it)
-	it.Close()
-	if err != nil {
+	return storage.IteratorError(it)
+}
+
+func (s *Schema) fulltextCorpus(q *fulltextQuery, b fulltextBinding) error {
+	if err := s.countFulltextDocuments(q, b); err != nil {
 		return err
 	}
 	for _, term := range q.terms {
@@ -504,7 +547,7 @@ func (s *Schema) fulltextCorpus(q *fulltextQuery, b fulltextBinding) error {
 			continue
 		}
 		prefix := fulltextPostingPrefix(b.index, word)
-		it := s.newRangeIterator(prefix, prefixSuccessor(prefix), false)
+		it := s.newBorrowedRangeReader(prefix, prefixSuccessor(prefix), false, "FulltextFrequency")
 		count := int64(0)
 		for ; it.Valid(); it.Next() {
 			if err := s.checkInterrupt(); err != nil {

@@ -62,10 +62,11 @@ func rowMemory(row map[string]Value) int64 {
 
 // Spill records own their row values. Seq gives deterministic, stable ties.
 type spillRecord struct {
-	Row  map[string]Value
-	Keys []string
-	Key  string
-	Seq  int64
+	Row   map[string]Value
+	Keys  []string
+	Order []Value
+	Key   string
+	Seq   int64
 }
 type spillSorter struct {
 	levels map[string]int
@@ -89,20 +90,32 @@ func (r *spillSorter) close() {
 	r.paths = nil
 }
 func (r *spillSorter) add(row map[string]Value, keys []string, key string) error {
-	if err := r.s.checkInterrupt(); err != nil {
-		return err
-	}
-	size := rowMemory(row) + int64(len(key)+len(keys)*32)
-	if r.bytes+size > r.s.memoryBudget() && len(r.rows) > 0 {
-		if err := r.flush(); err != nil {
-			return err
-		}
-	}
-	r.rows = append(r.rows, spillRecord{Row: copyRow(row), Keys: keys, Key: key, Seq: r.seq})
+	rec := spillRecord{Row: row, Keys: keys, Key: key, Seq: r.seq}
 	r.seq++
-	r.bytes += size
-	return nil
+	return r.addRecord(rec)
 }
+
+func (rec spillRecord) memory() int64 {
+	size := rowMemory(rec.Row) + int64(len(rec.Key)+len(rec.Keys)*32)
+	for _, v := range rec.Order {
+		size += windowValueBytes(v)
+	}
+	return size
+}
+
+func (r *spillSorter) sortRows() error {
+	err := r.s.checkInterrupt()
+	calls := 0
+	sort.Slice(r.rows, func(i, j int) bool {
+		calls++
+		if err == nil && calls%1024 == 0 {
+			err = r.s.checkInterrupt()
+		}
+		return err == nil && r.less(r.rows[i], r.rows[j])
+	})
+	return err
+}
+
 func (r *spillSorter) create() (*os.File, error) {
 	if r.dir == "" {
 		d, e := os.MkdirTemp(r.s.queryTempDir, "slopdb-query-*")
@@ -114,7 +127,9 @@ func (r *spillSorter) create() (*os.File, error) {
 	return os.CreateTemp(r.dir, "run-*")
 }
 func (r *spillSorter) flush() error {
-	sort.Slice(r.rows, func(i, j int) bool { return r.less(r.rows[i], r.rows[j]) })
+	if err := r.sortRows(); err != nil {
+		return err
+	}
 	f, e := r.create()
 	if e != nil {
 		return e
@@ -284,7 +299,9 @@ func (r *spillSorter) compactLevels() error {
 
 func (r *spillSorter) walk(visit func(spillRecord) error) error {
 	if len(r.paths) == 0 {
-		sort.Slice(r.rows, func(i, j int) bool { return r.less(r.rows[i], r.rows[j]) })
+		if err := r.sortRows(); err != nil {
+			return err
+		}
 		for _, row := range r.rows {
 			if e := r.s.checkInterrupt(); e != nil {
 				return e
@@ -309,6 +326,14 @@ func (r *spillSorter) walk(visit func(spillRecord) error) error {
 }
 func stableRecordLess(s *Schema, orders []OrderByClause) func(spillRecord, spillRecord) bool {
 	return func(a, b spillRecord) bool {
+		if a.Order != nil && b.Order != nil {
+			for i, order := range orders {
+				if cmp := s.compareOrderValues(a.Order[i], b.Order[i], order); cmp != 0 {
+					return cmp < 0
+				}
+			}
+			return a.Seq < b.Seq
+		}
 		if s.compareRows(a.Row, b.Row, orders) {
 			return true
 		}
@@ -631,9 +656,7 @@ func (h *diskHash) walk(key string, visit func(map[string]Value) error) error {
 }
 
 func (s *Schema) sortBounded(rows []map[string]Value, keys [][]string, orders []OrderByClause, window int64) ([]map[string]Value, [][]string, error) {
-	if window == 0 {
-		return nil, nil, nil
-	}
+	materialize := s.materializeOrder(orders)
 	sorter := newSpillSorter(s, stableRecordLess(s, orders))
 	defer sorter.close()
 	for i, row := range rows {
@@ -641,9 +664,22 @@ func (s *Schema) sortBounded(rows []map[string]Value, keys [][]string, orders []
 		if keys != nil {
 			k = keys[i]
 		}
-		if e := sorter.add(row, k, ""); e != nil {
-			return nil, nil, e
+		rec := spillRecord{Row: row, Keys: k, Seq: int64(i)}
+		if materialize {
+			var err error
+			rec.Order, err = s.evaluateOrderKeys(orders, row)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
+		if window != 0 {
+			if e := sorter.addRecord(rec); e != nil {
+				return nil, nil, e
+			}
+		}
+	}
+	if window == 0 {
+		return nil, nil, nil
 	}
 	var out []map[string]Value
 	var outKeys [][]string
@@ -663,11 +699,43 @@ func (s *Schema) sortBounded(rows []map[string]Value, keys [][]string, orders []
 	return out, outKeys, err
 }
 
-func (r *spillSorter) addRecord(rec spillRecord) error {
-	if e := r.add(rec.Row, rec.Keys, rec.Key); e != nil {
-		return e
+func (s *Schema) materializeOrder(orders []OrderByClause) bool {
+	for _, order := range orders {
+		if _, safe := s.expressionDependencies(order.Expr); !safe {
+			return false
+		}
 	}
-	r.rows[len(r.rows)-1].Seq = rec.Seq
+	return true
+}
+
+func (s *Schema) evaluateOrderKeys(orders []OrderByClause, row map[string]Value) ([]Value, error) {
+	if err := s.checkInterrupt(); err != nil {
+		return nil, err
+	}
+	keys := make([]Value, len(orders))
+	for i, order := range orders {
+		v, err := s.evalExpr(order.Expr, row)
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = v
+	}
+	return keys, nil
+}
+
+func (r *spillSorter) addRecord(rec spillRecord) error {
+	if err := r.s.checkInterrupt(); err != nil {
+		return err
+	}
+	size := rec.memory()
+	if r.bytes+size > r.s.memoryBudget() && len(r.rows) > 0 {
+		if err := r.flush(); err != nil {
+			return err
+		}
+	}
+	rec.Row = copyRow(rec.Row)
+	r.rows = append(r.rows, rec)
+	r.bytes += size
 	return nil
 }
 

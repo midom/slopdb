@@ -19,15 +19,66 @@ func (h *topHeap) Push(v any) {
 	r := v.(spillRecord)
 	r.Row = copyRow(r.Row)
 	h.rows = append(h.rows, r)
-	h.bytes += rowMemory(r.Row)
+	h.bytes += r.memory()
 }
 func (h *topHeap) Pop() any {
 	n := len(h.rows) - 1
 	r := h.rows[n]
 	h.rows[n] = spillRecord{}
 	h.rows = h.rows[:n]
-	h.bytes -= rowMemory(r.Row)
+	h.bytes -= r.memory()
 	return r
+}
+
+// orderedRows retains a bounded result window and switches to external sort
+// when that window cannot fit in the query's memory budget.
+type orderedRows struct {
+	heap     topHeap
+	sorter   *spillSorter
+	window   int64
+	peak     int64
+	spilling bool
+}
+
+func newOrderedRows(s *Schema, orders []OrderByClause, window int64) *orderedRows {
+	less := stableRecordLess(s, orders)
+	return &orderedRows{heap: topHeap{less: less}, sorter: newSpillSorter(s, less), window: window, spilling: window < 0}
+}
+
+func (o *orderedRows) add(rec spillRecord) error {
+	if o.spilling {
+		return o.sorter.addRecord(rec)
+	}
+	if o.window == 0 {
+		return nil
+	}
+	h := &o.heap
+	if int64(h.Len()) < o.window {
+		heap.Push(h, rec)
+	} else if h.less(rec, h.rows[0]) {
+		heap.Pop(h)
+		heap.Push(h, rec)
+	}
+	o.peak = max(o.peak, int64(h.Len()))
+	if h.bytes <= o.sorter.s.memoryBudget() {
+		return nil
+	}
+	o.spilling = true
+	for _, row := range h.rows {
+		if err := o.sorter.addRecord(row); err != nil {
+			return err
+		}
+	}
+	h.rows = nil
+	return nil
+}
+
+func (o *orderedRows) walk(visit func(spillRecord) error) error {
+	if !o.spilling {
+		o.sorter.rows = o.heap.rows
+		o.heap.rows = nil
+	}
+	return o.sorter.walk(visit)
 }
 
 // Consume the snapshot's input incrementally, retaining only LIMIT+OFFSET rows
@@ -78,12 +129,11 @@ func (s *Schema) streamOrderedSelect(stmt *SelectStmt, info *TableInfo, exprCols
 			finish(inputs, int64(len(result)), err)
 		}
 	}()
-	less := stableRecordLess(s, stmt.OrderBy)
-	h := &topHeap{less: less}
-	sorter := newSpillSorter(s, less)
-	defer sorter.close()
-	spilling := stmt.Limit < 0
-	window := limitWindow(stmt.Limit, stmt.Offset)
+	ordered := newOrderedRows(s, stmt.OrderBy, limitWindow(stmt.Limit, stmt.Offset))
+	defer ordered.sorter.close()
+	if finish != nil {
+		defer func() { s.profile.Operators[s.profile.parent()].PeakBufferedRows = ordered.peak }()
+	}
 	needed := joinRequiredNames(stmt)
 	bare := map[string]bool{}
 	for _, c := range info.Columns {
@@ -117,33 +167,13 @@ func (s *Schema) streamOrderedSelect(stmt *SelectStmt, info *TableInfo, exprCols
 			}
 			row[c.name] = v
 		}
-		for _, o := range stmt.OrderBy {
-			if _, e := s.evalExpr(o.Expr, row); e != nil {
-				return e
-			}
+		keys, e := s.evaluateOrderKeys(stmt.OrderBy, row)
+		if e != nil {
+			return e
 		}
-		rec := spillRecord{Row: row, Seq: inputs}
+		rec := spillRecord{Row: row, Order: keys, Seq: inputs}
 		inputs++
-		if !spilling {
-			if int64(h.Len()) < window {
-				heap.Push(h, rec)
-			} else if less(rec, h.rows[0]) {
-				heap.Pop(h)
-				heap.Push(h, rec)
-			}
-			if h.bytes <= s.memoryBudget() {
-				return nil
-			}
-			spilling = true
-			for _, r := range h.rows {
-				if e := sorter.addRecord(r); e != nil {
-					return e
-				}
-			}
-			h.rows = nil
-			return nil
-		}
-		return sorter.addRecord(rec)
+		return ordered.add(rec)
 	})
 	if err != nil {
 		return nil, true, err
@@ -168,15 +198,7 @@ func (s *Schema) streamOrderedSelect(stmt *SelectStmt, info *TableInfo, exprCols
 		}
 		return nil
 	}
-	if spilling {
-		err = sorter.walk(accept)
-	} else {
-		for h.Len() > 0 {
-			rec := heap.Pop(h).(spillRecord)
-			sorter.rows = append(sorter.rows, rec)
-		}
-		err = sorter.walk(accept)
-	}
+	err = ordered.walk(accept)
 	if errors.Is(err, errAccessStop) {
 		err = nil
 	}

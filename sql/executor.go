@@ -1456,7 +1456,19 @@ func (s *Schema) Explain(stmt *ExplainStmt) (*ResultSet, error) {
 		covering := s.coveringPlan(inner, tname, info)
 		_, point := s.primaryKeyLookup(inner.Where, tname, info)
 		ordered := false
-		if join != nil {
+		var natural *naturalFulltextPlan
+		if hasFulltextCondition(inner.Where) {
+			columns, projection, duplicate := s.selectProjection(inner, info)
+			natural, _ = s.planNaturalFulltext(inner, info, projection, columns, duplicate, hasWindows(inner))
+		}
+		if natural != nil {
+			index := natural.binding.index.SQLName()
+			addRow("OpenFulltext", 0, columnCount, 0, index, "", "table="+natural.doc.info.Name)
+			addRow("PostingSeek", 0, 0, 0, index, "", "merge natural-language postings; candidates determined at execution")
+			if natural.page.info != nil {
+				addRow("JoinAccess", 0, 0, 0, "PRIMARY", "", natural.page.alias+": probe the joined row by clustered key")
+			}
+		} else if join != nil {
 			addRow("JoinPlan", 0, 0, 0, join.description(), "", "estimated order; selective input counts refine execution")
 			var mask uint64
 			for _, i := range join.order {
@@ -2872,7 +2884,7 @@ func (s *Schema) CreateIndex(stmt *CreateIndexStmt) error {
 		return err
 	}
 	if idx.Fulltext {
-		idx.FulltextVersion = fulltextIndexVersion
+		idx.FulltextVersion = fulltextVersionForIndex(idx)
 	}
 	if err := validateFulltextIndex(info, idx); err != nil {
 		return err
@@ -3189,9 +3201,13 @@ func (s *Schema) Union(stmt *UnionStmt) (*ResultSet, error) {
 			}
 			orders[i].Expr = &ColumnRefExpr{Name: left.Columns[n-1].Name}
 		}
-		for _, row := range left.Rows {
-			if _, err := s.evalExpr(orders[i].Expr, row); err != nil {
-				return nil, err
+	}
+	if !s.materializeOrder(orders) {
+		for _, order := range orders {
+			for _, row := range left.Rows {
+				if _, err := s.evalExpr(order.Expr, row); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -4907,6 +4923,13 @@ func (s *Schema) selectInto(stmt *SelectStmt, dst *ResultSet) (result *ResultSet
 			}
 		}
 	}
+	if rows, used, err := s.selectNaturalFulltext(stmt, info, exprCols, rs.Columns, duplicateProjection, windowed); used {
+		if err != nil {
+			return nil, err
+		}
+		rs.Rows = rows
+		return rs, nil
+	}
 	if sorted, used, sortErr := s.streamOrderedSelectIfNoWindows(stmt, info, exprCols, rs.Columns); used || sortErr != nil {
 		if sortErr != nil {
 			return nil, sortErr
@@ -5260,9 +5283,13 @@ func (s *Schema) selectInto(stmt *SelectStmt, dst *ResultSet) (result *ResultSet
 			}
 			order.Expr = &ColumnRefExpr{Name: rs.Columns[n-1].Name}
 		}
-		for _, row := range rows {
-			if _, err := s.evalExpr(order.Expr, row); err != nil {
-				return nil, err
+	}
+	if orderedIndex || !s.materializeOrder(stmt.OrderBy) {
+		for _, order := range stmt.OrderBy {
+			for _, row := range rows {
+				if _, err := s.evalExpr(order.Expr, row); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -5927,41 +5954,38 @@ func (s *Schema) evalSubqueryValue(sub *SelectStmt, outer map[string]Value) (Val
 }
 
 func (s *Schema) compareRows(a, b map[string]Value, orders []OrderByClause) bool {
-	for _, o := range orders {
-		va, err := s.evalExpr(o.Expr, a)
+	for _, order := range orders {
+		va, err := s.evalExpr(order.Expr, a)
 		if err != nil {
 			va = NewNullValue()
 		}
-		vb, err := s.evalExpr(o.Expr, b)
+		vb, err := s.evalExpr(order.Expr, b)
 		if err != nil {
 			vb = NewNullValue()
 		}
-
-		if va.Null || vb.Null {
-			if va.Null && vb.Null {
-				continue
-			}
-			if o.NullsFirst {
-				return va.Null
-			}
-			if o.NullsLast {
-				return !va.Null
-			}
-			if o.Desc {
-				return !va.Null
-			}
-			return va.Null
-		}
-
-		cmp := s.orderValueCompare(va, vb)
-		if cmp != 0 {
-			if o.Desc {
-				return cmp > 0
-			}
+		if cmp := s.compareOrderValues(va, vb, order); cmp != 0 {
 			return cmp < 0
 		}
 	}
 	return false
+}
+
+func (s *Schema) compareOrderValues(a, b Value, order OrderByClause) int {
+	if a.Null || b.Null {
+		if a.Null && b.Null {
+			return 0
+		}
+		nullsFirst := order.NullsFirst || !order.NullsLast && !order.Desc
+		if a.Null == nullsFirst {
+			return -1
+		}
+		return 1
+	}
+	cmp := s.orderValueCompare(a, b)
+	if order.Desc {
+		return -cmp
+	}
+	return cmp
 }
 
 func (s *Schema) matchingDMLRows(tableName string, info *TableInfo, where Expression, limit, offset int64) ([]storage.KeyValue, error) {

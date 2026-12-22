@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -12,6 +13,31 @@ import (
 )
 
 const fulltextIndexVersion = 1
+const fieldFulltextIndexVersion = 2
+
+func fulltextVersionForIndex(idx *IndexInfo) int {
+	if idx.FullTextConfig != nil && idx.FullTextConfig.Ranking == "bm25f" {
+		return fieldFulltextIndexVersion
+	}
+	return fulltextIndexVersion
+}
+
+func fulltextMarkerLengths(data []byte, lengths []uint64) error {
+	var positions uint64
+	for i := range lengths {
+		value, n := binary.Uvarint(data)
+		if n <= 0 || value >= math.MaxUint64-positions {
+			return fmt.Errorf("malformed FULLTEXT document marker")
+		}
+		positions += value + 1 // separator between fields
+		lengths[i] = value
+		data = data[n:]
+	}
+	if len(data) != 0 {
+		return fmt.Errorf("trailing FULLTEXT document marker data")
+	}
+	return nil
+}
 
 func fulltextDocumentPrefix(idx *IndexInfo) []byte {
 	return append([]byte(idx.storagePrefix()), 'd', ':')
@@ -31,15 +57,23 @@ func (s *Schema) fulltextIndexMutations(idx *IndexInfo, row map[string]Value, ke
 		return nil, err
 	}
 	words := make([]string, 0)
+	fieldAware := fulltextVersionForIndex(idx) == fieldFulltextIndexVersion
+	var marker []byte
 	for _, name := range idx.columnNames() {
 		value := row[name]
 		if value.Null {
+			if fieldAware {
+				marker = binary.AppendUvarint(marker, 0)
+			}
 			words = append(words, "")
 			continue
 		}
 		part, err := analysis.words(value.String(), s.memoryBudget()-int64(len(words))*16)
 		if err != nil {
 			return nil, err
+		}
+		if fieldAware {
+			marker = binary.AppendUvarint(marker, uint64(len(part)))
 		}
 		words = append(words, part...)
 		words = append(words, "") // phrases never cross fields
@@ -62,7 +96,10 @@ func (s *Schema) fulltextIndexMutations(idx *IndexInfo, row map[string]Value, ke
 	}
 	document := append(fulltextDocumentPrefix(idx), key...)
 	result := make([]storage.Mutation, 0, len(positions)+1)
-	result = append(result, storage.Mutation{Key: document, Value: binary.AppendUvarint(nil, uint64(len(words))), Delete: remove})
+	if !fieldAware {
+		marker = binary.AppendUvarint(nil, uint64(len(words)))
+	}
+	result = append(result, storage.Mutation{Key: document, Value: marker, Delete: remove})
 	terms := make([]string, 0, len(positions))
 	for word := range positions {
 		terms = append(terms, word)
@@ -112,7 +149,7 @@ func (s *Schema) writeIndexRow(idx *IndexInfo, row map[string]Value, key []byte,
 func (s *Schema) upgradeFulltextIndexes() error {
 	var names []string
 	for name, idx := range s.indexes {
-		if idx.Fulltext && idx.FulltextVersion < fulltextIndexVersion {
+		if idx.Fulltext && idx.FulltextVersion < fulltextVersionForIndex(idx) {
 			names = append(names, name)
 		}
 	}
@@ -138,7 +175,7 @@ func (s *Schema) upgradeFulltextIndexes() error {
 					return err
 				}
 			}
-			idx.FulltextVersion = fulltextIndexVersion
+			idx.FulltextVersion = fulltextVersionForIndex(idx)
 			return s.saveIndexes()
 		}); err != nil {
 			return err

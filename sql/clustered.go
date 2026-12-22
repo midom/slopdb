@@ -3,6 +3,7 @@ package sql
 import (
 	"encoding/binary"
 	"math"
+	"strings"
 )
 
 // The clustered layout stores the row itself under its sortable primary key.
@@ -104,4 +105,12 @@ func appendEscapedClustered(key, data []byte) []byte {
 		}
 	}
 	return append(key, 0, 0)
+}
+
+func decodeClusteredInteger(key, prefix string) (Value, bool) {
+	suffix, ok := strings.CutPrefix(key, prefix)
+	if !ok || len(suffix) != 9 || suffix[0] != 1 {
+		return Value{}, false
+	}
+	return NewIntValue(int64(binary.BigEndian.Uint64([]byte(suffix[1:])) ^ (1 << 63))), true
 }
