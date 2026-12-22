@@ -70,6 +70,8 @@ func noWALCLISignalTest(testState *regressionEnv, dir string) {
 	noWALCLIMust(testState, err)
 	slave, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", number), os.O_RDWR, 0)
 	noWALCLIMust(testState, err)
+	initialMode, err := unix.IoctlGetTermios(int(master.Fd()), unix.TCGETS)
+	noWALCLIMust(testState, err)
 	cmd := exec.Command(testState.cli(), "--no-wal", dir)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
@@ -117,10 +119,16 @@ func noWALCLISignalTest(testState *regressionEnv, dir string) {
 	var waitErr error
 	go func() { waitErr = cmd.Wait(); close(finished) }()
 	mustWait(finished)
-	noWALCLIMust(testState, waitErr)
 	mu.Lock()
-	noWALCLIAssert(testState, !strings.Contains(output, "DATA RACE"), "signal race: "+output)
+	gotOutput := output
 	mu.Unlock()
+	if waitErr != nil {
+		testState.t.Fatalf("CLI failed after SIGTERM: %v\n%s", waitErr, gotOutput)
+	}
+	noWALCLIAssert(testState, !strings.Contains(gotOutput, "DATA RACE"), "signal race: "+gotOutput)
+	finalMode, err := unix.IoctlGetTermios(int(master.Fd()), unix.TCGETS)
+	noWALCLIMust(testState, err)
+	noWALCLIAssert(testState, *initialMode == *finalMode, "SIGTERM did not restore terminal settings")
 	noWALCLIVerify(testState, dir, 1)
 }
 func TestNoWALCLI(testT *testing.T) {

@@ -26,12 +26,10 @@ import (
 
 var (
 	queryRunning     atomic.Int32
-	queryWG          sync.WaitGroup
 	shuttingDown     atomic.Bool
-	sigChan          chan os.Signal
+	shutdownContext  = context.Background()
 	cancelFunc       func()
 	cancelMu         sync.Mutex
-	currentRLMu      sync.Mutex
 	currentRL        *readline.Instance
 	currentNode      *replication.Node
 	currentDB        *db.Database
@@ -247,34 +245,51 @@ func Run() {
 		}
 		return
 	}
-	sigChan = make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	interactive := readline.IsTerminal(int(os.Stdin.Fd()))
+	var source io.Reader = os.Stdin
+	if interactive {
+		source = readline.Stdin
+	}
+	input := readline.NewCancelableStdin(source)
+	defer input.Close()
+	ctx, cancelShutdown := context.WithCancel(context.Background())
+	shutdownContext = ctx
+	defer cancelShutdown()
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+	defer signal.Stop(term)
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, syscall.SIGINT)
+	defer signal.Stop(interrupt)
 	go func() {
-		for sig := range sigChan {
-			if sig == syscall.SIGTERM {
+		for {
+			select {
+			case <-term:
 				shuttingDown.Store(true)
-			}
-			cancelMu.Lock()
-			cancel := cancelFunc
-			cancelMu.Unlock()
-			if sig == syscall.SIGTERM {
-				if cancel != nil {
+				cancelShutdown()
+				// Wake stdin without closing readline or changing terminal state
+				// from the signal goroutine. The CLI owns its cleanup.
+				_ = input.Close()
+				return
+			case <-interrupt:
+				cancelMu.Lock()
+				cancel := cancelFunc
+				cancelMu.Unlock()
+				if queryRunning.Load() == 1 && cancel != nil {
 					cancel()
+					fmt.Fprint(os.Stderr, "\nInterrupt — stopping query\n")
 				}
-				exitCLI(0)
-			}
-			if queryRunning.Load() == 1 && cancel != nil {
-				cancel()
-				fmt.Fprint(os.Stderr, "\nInterrupt — stopping query\n")
+			case <-ctx.Done():
+				return
 			}
 		}
 	}()
 
-	if readline.IsTerminal(int(os.Stdin.Fd())) {
+	if interactive {
 		cliCfg.allowDotCommands = true
-		processREPL()
+		processREPL(input)
 	} else {
-		processPipe()
+		processPipe(input)
 	}
 }
 
@@ -307,13 +322,8 @@ func exitCLI(status int) {
 	if cancel != nil {
 		cancel()
 	}
-	queryWG.Wait()
-	currentRLMu.Lock()
-	rl := currentRL
-	currentRL = nil
-	currentRLMu.Unlock()
-	if rl != nil {
-		_ = rl.Close()
+	if currentRL != nil {
+		_ = currentRL.Close()
 	}
 	closeCLIOutputFiles()
 	if err := closeCurrentDatabase(); err != nil {
@@ -323,8 +333,11 @@ func exitCLI(status int) {
 	os.Exit(status)
 }
 
-func processPipe() {
-	data, err := io.ReadAll(os.Stdin)
+func processPipe(input io.Reader) {
+	data, err := io.ReadAll(input)
+	if shuttingDown.Load() {
+		return
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading stdin: %v\n", err)
 		exitCLI(1)
@@ -344,8 +357,9 @@ func processPipe() {
 	}
 }
 
-func processREPL() {
+func processREPL(input io.ReadCloser) {
 	rl, err := readline.NewEx(&readline.Config{
+		Stdin:             input,
 		Prompt:            "\033[32mslopdb> \033[0m",
 		HistoryFile:       currentDBPath + ".history",
 		InterruptPrompt:   "^C",
@@ -354,18 +368,12 @@ func processREPL() {
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "readline init failed, falling back to basic mode: %v\n", err)
-		processBasic()
+		processBasic(input)
 		return
 	}
-	currentRLMu.Lock()
 	currentRL = rl
-	currentRLMu.Unlock()
 	defer func() {
-		currentRLMu.Lock()
-		if currentRL == rl {
-			currentRL = nil
-		}
-		currentRLMu.Unlock()
+		currentRL = nil
 		_ = rl.Close()
 	}()
 
@@ -376,6 +384,9 @@ func processREPL() {
 
 	for {
 		line, err := rl.Readline()
+		if shuttingDown.Load() {
+			break
+		}
 		if err != nil {
 			if err == readline.ErrInterrupt {
 				if queryRunning.Load() == 1 {
@@ -422,9 +433,9 @@ func processREPL() {
 	fmt.Println()
 }
 
-func processBasic() {
-	data, err := io.ReadAll(os.Stdin)
-	if err != nil {
+func processBasic(input io.Reader) {
+	data, err := io.ReadAll(input)
+	if err != nil || shuttingDown.Load() {
 		return
 	}
 
@@ -468,7 +479,7 @@ func executeSQL(sql string, showTiming bool) {
 		cliPrintf("%s\n", sql)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(shutdownContext)
 	cancelMu.Lock()
 	if shuttingDown.Load() {
 		cancelMu.Unlock()
@@ -495,9 +506,7 @@ func executeSQL(sql string, showTiming bool) {
 	}
 	done := make(chan execResult, 1)
 
-	queryWG.Add(1)
 	go func() {
-		defer queryWG.Done()
 		result, err := currentDB.ExecContext(ctx, sql)
 		done <- execResult{result, err}
 	}()
@@ -521,7 +530,7 @@ func executeSQL(sql string, showTiming bool) {
 			err = fmt.Errorf("query interrupted")
 		}
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		if cliCfg.bail {
+		if cliCfg.bail && !shuttingDown.Load() {
 			exitCLI(1)
 		}
 		return
@@ -549,6 +558,9 @@ func executeSQL(sql string, showTiming bool) {
 }
 
 func handleDotCommand(cmd string) {
+	if shuttingDown.Load() {
+		return
+	}
 	// All entry points, including .read content and the basic-mode fallback,
 	// share this gate. Input cannot enable its own dot-command permission.
 	if !cliCfg.allowDotCommands {
@@ -661,7 +673,7 @@ func handleDotCommand(cmd string) {
 		}
 
 	case cmd == ".integrity":
-		report, err := currentDB.CheckIntegrity()
+		report, err := currentDB.CheckIntegrityContext(shutdownContext)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Integrity error: %v\n", err)
 			if cliCfg.bail {
@@ -673,7 +685,7 @@ func handleDotCommand(cmd string) {
 
 	case strings.HasPrefix(cmd, ".backup "):
 		destination := strings.TrimSpace(strings.TrimPrefix(cmd, ".backup "))
-		if err := currentDB.Backup(destination); err != nil {
+		if err := currentDB.BackupContext(shutdownContext, destination); err != nil {
 			fmt.Fprintf(os.Stderr, "Backup error: %v\n", err)
 			if cliCfg.bail {
 				exitCLI(1)

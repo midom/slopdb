@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"slopdb/db"
 	"slopdb/internal/display"
@@ -402,12 +403,12 @@ func handleImport(filePath, tableName string) {
 		fmt.Fprintf(os.Stderr, "Error: cannot read CSV header: %v\n", err)
 		return
 	}
-	_, path, err := currentDB.NamespaceSettings(context.Background())
+	_, path, err := currentDB.NamespaceSettings(shutdownContext)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading import namespace: %v\n", err)
 		return
 	}
-	ctx := sql.WithNamespaceSearchPath(context.Background(), path)
+	ctx := sql.WithNamespaceSearchPath(shutdownContext, path)
 	transaction, err := currentDB.BeginContext(ctx)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error starting import: %v\n", err)
@@ -477,7 +478,9 @@ func handleRead(arg string) {
 	var content []byte
 	if strings.HasPrefix(arg, "|") {
 		cmdStr := strings.TrimPrefix(arg, "|")
-		out, err := exec.Command("sh", "-c", cmdStr).Output()
+		cmd := exec.CommandContext(shutdownContext, "sh", "-c", cmdStr)
+		cmd.WaitDelay = time.Second
+		out, err := cmd.Output()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error running command: %v\n", err)
 			return
@@ -624,7 +627,7 @@ func handleOpen(cmd string) {
 }
 
 func runShell(arg string) {
-	cmd := exec.Command("sh", "-c", arg)
+	cmd := exec.CommandContext(shutdownContext, "sh", "-c", arg)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

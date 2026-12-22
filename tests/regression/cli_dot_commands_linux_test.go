@@ -19,6 +19,7 @@ import (
 
 func TestCLIDotCommandsInteractiveAndShellOptIn(t *testing.T) {
 	env := newRegressionEnv(t)
+	cli := env.cli()
 	for _, terminal := range []bool{false, true} {
 		t.Run(fmt.Sprintf("terminal=%v", terminal), func(t *testing.T) {
 			dir := t.TempDir()
@@ -29,7 +30,7 @@ func TestCLIDotCommandsInteractiveAndShellOptIn(t *testing.T) {
 			if !terminal {
 				args = append([]string{"--allow-dot-commands"}, args...)
 			}
-			cmd := exec.CommandContext(ctx, env.cli(), args...)
+			cmd := exec.CommandContext(ctx, cli, args...)
 			input := ".system touch " + marker + "\n.quit\n"
 			if !terminal {
 				cmd.Stdin = strings.NewReader(input)
