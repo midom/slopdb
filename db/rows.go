@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"slices"
 	"sync"
-	"time"
 
 	"slopdb/sql"
 )
@@ -119,6 +118,15 @@ func (s *Stmt) QueryContext(ctx context.Context, args ...any) (*Rows, error) {
 	if s.session != nil {
 		return s.session.queryRows(ctx, "", s, args, s.bound, false)
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.db.defaultGate.LockContext(ctx); err != nil {
+		return nil, err
+	}
+	path := s.db.schema.SessionSearchPath()
+	s.db.defaultGate.Unlock()
+	ctx = sql.WithNamespaceSearchPath(ctx, path)
 	session, err := s.db.newSessionContext(ctx)
 	if err != nil {
 		return nil, err
@@ -186,6 +194,11 @@ func (s *Session) queryRowsParsed(ctx context.Context, query string, prepared *S
 				_ = s.finishTransactionAbort(err)
 			}
 		}
+		if bound && !s.schema.InTransaction() {
+			s.db.mu.Lock()
+			s.closeLocked()
+			s.db.mu.Unlock()
+		}
 		finishActivity.end()
 		s.clearActive()
 		s.db.execution.RUnlockForReader(s.executionReader)
@@ -245,34 +258,12 @@ func (s *Session) queryRowsParsed(ctx context.Context, query string, prepared *S
 		return nil, err
 	}
 	s.schema.SetContext(s.db.inspectionContext(readStatementContext(ctx, s.schema, statements[0]), statements[0], s.schema.Dialect()))
-	deadline := time.Now().Add(lockTimeout)
-	for {
-		err = s.db.statementCatalogLock(s.schema, statements[0])
-		if err == nil {
-			break
-		}
-		var waiting *lockWait
-		if !errors.As(err, &waiting) {
-			release()
-			return nil, err
-		}
-		if lockTimeout == 0 {
-			release()
-			return nil, s.db.lockDiagnosticError(s.schema, waiting.request, fmt.Errorf("%w: %w", ErrLockTimeout, context.DeadlineExceeded))
-		}
-		if err = s.db.waitForLock(ctx, s.schema, waiting.request, deadline); err != nil {
-			if errors.Is(err, ErrDeadlock) {
-				_ = s.schema.Rollback()
-			}
-			release()
-			return nil, err
-		}
-	}
 	s.schema.StatementReadView(statements[0])
 	if err = s.schema.StartStatement(); err != nil {
 		release()
 		return nil, err
 	}
+	unresolvedStmt := statements[0]
 	statements[0], err = s.schema.ResolveNamespaces(statements[0])
 	if err != nil {
 		release()
@@ -335,7 +326,10 @@ func (s *Session) queryRowsParsed(ctx context.Context, query string, prepared *S
 		}
 	}
 	if rows.cursor == nil {
-		result, execErr := s.db.execStatements(context.WithValue(ctx, reuseReadSnapshotKey{}, true), statements, s.schema, bound, lockTimeout)
+		// Pass the original unresolved statement directly to execAdmittedStatementsInto
+		// so neither replication admission nor ResolveNamespaces runs twice.
+		statements[0] = unresolvedStmt
+		result, execErr := s.db.execAdmittedStatementsInto(context.WithValue(ctx, reuseReadSnapshotKey{}, true), statements, s.schema, bound, lockTimeout, nil, nil)
 		if execErr != nil {
 			release()
 			return nil, execErr

@@ -84,6 +84,9 @@ func readAnyPacket(r io.Reader, limit int) ([]byte, byte, byte, error) {
 	return data, h[3], next, e
 }
 func (c *client) receiveLocalUpload() (pending []byte, next byte, compressedNext byte, err error) {
+	if c.transport != nil {
+		c.transport.beginCommand()
+	}
 	data, first, next, e := readAnyPacket(c.conn, c.server.config.MaxPacketBytes)
 	if e != nil {
 		return nil, 0, 0, e

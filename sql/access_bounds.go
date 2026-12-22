@@ -51,13 +51,16 @@ func accessRangeIntervals(start []byte, column string, info *TableInfo, idx *Ind
 	// components lack a terminator, so their prefix bands cannot be derived
 	// from the original literal's byte length. Scan the TEXT band and retain
 	// the SQL predicate as a residual instead.
-	if idx != nil && typ == ColText && !idx.binaryColumns[column] && idx.collation != "" && idx.collation != BinaryCollation {
-		band := []byte{3}
-		if len(idx.columnNames()) > 1 || idx.hasPrefixes() {
-			band = []byte(hex.EncodeToString(band))
+	if idx != nil && typ == ColText && !idx.binaryColumns[column] {
+		colMode := idx.columnCollation(column)
+		if colMode != "" && colMode != BinaryCollation {
+			band := []byte{3}
+			if len(idx.columnNames()) > 1 || idx.hasPrefixes() {
+				band = []byte(hex.EncodeToString(band))
+			}
+			low := append(copyBytes(start), band...)
+			return []coveringInterval{{low, prefixSuccessor(low)}}, false
 		}
-		low := append(copyBytes(start), band...)
-		return []coveringInterval{{low, prefixSuccessor(low)}}, false
 	}
 	if idx == nil || (typ != ColText && typ != ColBlob) || c.upper == nil {
 		add(low, high)
@@ -118,29 +121,47 @@ func normalizeAccessIntervals(intervals []coveringInterval) []coveringInterval {
 // strings, embedded NULs, or empty blobs.
 func accessRangeBounds(start []byte, column string, info *TableInfo, idx *IndexInfo, c *tupleConstraint) (low, high []byte, exact bool) {
 	var typ ColumnType
+	var unsigned bool
 	for _, def := range info.Columns {
 		if def.Name == column {
 			typ = def.ColType
+			unsigned = def.Unsigned
 			break
 		}
 	}
-	tag := byte(1)
+	lowTag, highTag := byte(1), byte(1)
 	switch typ {
+	case ColInteger:
+		if unsigned {
+			// Unsigned values <= MaxInt64 encode under tag 1; values > MaxInt64 encode under tag 5.
+			lowTag, highTag = 1, 5
+		}
+	case ColUnsigned:
+		lowTag, highTag = 1, 5
 	case ColReal:
-		tag = 2
+		lowTag, highTag = 2, 2
 	case ColText:
-		tag = 3
+		lowTag, highTag = 3, 3
 	case ColBlob:
-		tag = 4
+		lowTag, highTag = 4, 4
+	case ColDecimal:
+		lowTag, highTag = 6, 6
+	case ColJSON:
+		lowTag, highTag = 7, 7
 	}
-	band := []byte{tag}
-	if idx != nil && (len(idx.columnNames()) > 1 || idx.hasPrefixes()) {
-		band = []byte(hex.EncodeToString(band))
+	hexEncoded := idx != nil && (len(idx.columnNames()) > 1 || idx.hasPrefixes())
+	encodeBand := func(tag byte) []byte {
+		b := []byte{tag}
+		if hexEncoded {
+			return []byte(hex.EncodeToString(b))
+		}
+		return b
 	}
+	band := encodeBand(lowTag)
 	low = append(copyBytes(start), band...)
-	high = prefixSuccessor(low)
+	high = prefixSuccessor(append(copyBytes(start), encodeBand(highTag)...))
 	variable := idx != nil && (typ == ColText || typ == ColBlob)
-	exact = !variable
+	exact = !variable && lowTag == highTag
 	if c.lower != nil {
 		low = appendAccessValueColumn(start, *c.lower, idx, info, column)
 		if variable {
@@ -203,18 +224,31 @@ func variableIndexColumns(info *TableInfo, idx *IndexInfo) bool {
 // Bound intersection currently compares literal TEXT bytewise. Until that
 // intersection uses the configured collation, avoid narrowing a Unicode TEXT
 // range and let the full scan evaluate the SQL predicate.
+func (idx *IndexInfo) columnCollation(column string) Collation {
+	if idx == nil {
+		return ""
+	}
+	if mode := idx.columnCollations[column]; mode != "" {
+		return mode
+	}
+	return idx.collation
+}
+
 func collatedTextRange(info *TableInfo, idx *IndexInfo, column string) bool {
 	if info == nil {
 		return false
 	}
-	mode := info.collation
+	var mode Collation
 	if idx != nil {
-		mode = idx.collation
 		if idx.binaryColumns[column] {
 			return false
 		}
-	} else if info.binaryColumn(column) {
-		return false
+		mode = idx.columnCollation(column)
+	} else {
+		if info.binaryColumn(column) {
+			return false
+		}
+		mode = info.columnCollation(column)
 	}
 	if mode == "" || mode == BinaryCollation {
 		return false

@@ -29,7 +29,6 @@ type WalWriter struct {
 	stats  *walStatistics
 	file   walFile
 	writer *bufio.Writer
-	block  []byte
 	offset int
 
 	directory       string
@@ -46,7 +45,6 @@ func NewWalWriter(path string) (*WalWriter, error) {
 	return &WalWriter{
 		file:      f,
 		writer:    bufio.NewWriterSize(f, kBlockSize*2),
-		block:     make([]byte, kBlockSize),
 		offset:    0,
 		directory: filepath.Dir(path),
 	}, nil
@@ -65,11 +63,14 @@ func (w *WalWriter) AddRecord(data []byte) (err error) {
 			w.stats.payloadBytes.Add(int64(length))
 		}
 	}()
+	var zeros [kHeaderSize]byte
+	var header [kHeaderSize]byte
+	var typBuf [1]byte
 	begin := true
 	for begin || len(data) > 0 {
 		left := kBlockSize - w.offset
 		if left < kHeaderSize {
-			if _, err := w.writer.Write(make([]byte, left)); err != nil {
+			if _, err := w.writer.Write(zeros[:left]); err != nil {
 				return err
 			}
 			w.offset = 0
@@ -88,12 +89,12 @@ func (w *WalWriter) AddRecord(data []byte) (err error) {
 		} else if end {
 			typ = kLastType
 		}
-		crc := crc32.Update(crc32.ChecksumIEEE(data[:n]), crc32.IEEETable, []byte{typ})
-		header := make([]byte, kHeaderSize)
-		binary.LittleEndian.PutUint32(header, crc)
+		typBuf[0] = typ
+		crc := crc32.Update(crc32.ChecksumIEEE(data[:n]), crc32.IEEETable, typBuf[:])
+		binary.LittleEndian.PutUint32(header[:], crc)
 		binary.LittleEndian.PutUint16(header[4:], uint16(n))
 		header[6] = typ
-		if _, err := w.writer.Write(header); err != nil {
+		if _, err := w.writer.Write(header[:]); err != nil {
 			return err
 		}
 		if _, err := w.writer.Write(data[:n]); err != nil {
@@ -156,9 +157,10 @@ func (w *WalWriter) Close() error {
 }
 
 type WalReader struct {
-	file   *os.File
-	reader *bufio.Reader
-	offset int
+	file          *os.File
+	reader        *bufio.Reader
+	offset        int
+	allowZeroTail bool
 }
 
 func NewWalReader(path string) (*WalReader, error) {
@@ -190,23 +192,32 @@ func (r *WalReader) ReadRecord() ([]byte, error) {
 				}
 			}
 		}
-		header := make([]byte, kHeaderSize)
-		_, err := io.ReadFull(r.reader, header)
+		var header [kHeaderSize]byte
+		_, err := io.ReadFull(r.reader, header[:])
 		if err != nil {
 			if err == io.EOF && !fragmented {
 				return nil, io.EOF
 			}
-			return nil, fmt.Errorf("truncated WAL record: %w", io.ErrUnexpectedEOF)
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				return nil, fmt.Errorf("truncated WAL record: %w", io.ErrUnexpectedEOF)
+			}
+			return nil, fmt.Errorf("WAL read error: %w", err)
+		}
+		if r.allowZeroTail && header == [kHeaderSize]byte{} {
+			return nil, r.readZeroTail()
 		}
 		n := int(binary.LittleEndian.Uint16(header[4:]))
 		typ := header[6]
 		fragment := make([]byte, n)
 		if _, err := io.ReadFull(r.reader, fragment); err != nil {
-			return nil, fmt.Errorf("truncated WAL record: %w", io.ErrUnexpectedEOF)
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				return nil, fmt.Errorf("truncated WAL record: %w", io.ErrUnexpectedEOF)
+			}
+			return nil, fmt.Errorf("WAL read error: %w", err)
 		}
 		r.offset = (r.offset + kHeaderSize + n) % kBlockSize
-		crc := crc32.Update(crc32.ChecksumIEEE(fragment), crc32.IEEETable, []byte{typ})
-		if crc != binary.LittleEndian.Uint32(header) {
+		crc := crc32.Update(crc32.ChecksumIEEE(fragment), crc32.IEEETable, header[6:7])
+		if crc != binary.LittleEndian.Uint32(header[:]) {
 			return nil, fmt.Errorf("WAL CRC mismatch")
 		}
 		switch typ {
@@ -233,6 +244,26 @@ func (r *WalReader) ReadRecord() ([]byte, error) {
 			return append(result, fragment...), nil
 		default:
 			return nil, fmt.Errorf("unknown WAL record type: %d", typ)
+		}
+	}
+}
+
+// Recovery may ignore an unwritten suffix of the newest generation, provided
+// the entire suffix is zero. Later nonzero bytes could contain durable records.
+func (r *WalReader) readZeroTail() error {
+	var buf [4096]byte
+	for {
+		n, err := r.reader.Read(buf[:])
+		for _, b := range buf[:n] {
+			if b != 0 {
+				return fmt.Errorf("zero WAL header before nonzero data")
+			}
+		}
+		if err == io.EOF {
+			return fmt.Errorf("zero-filled WAL tail: %w", io.ErrUnexpectedEOF)
+		}
+		if err != nil {
+			return fmt.Errorf("WAL read error: %w", err)
 		}
 	}
 }

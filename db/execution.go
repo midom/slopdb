@@ -166,6 +166,9 @@ func (s *Session) tryPointUpdate(ctx context.Context, statements []sql.Statement
 	if s.schema.HasReplicaReadSnapshot() {
 		return nil, false, nil
 	}
+	if ctx.Value(publicationAbortContextKey{}) != nil {
+		return nil, false, nil
+	}
 	held := d.locks.snapshot(s.schema)
 	catalog, err := d.locks.acquirePointCatalog(s.schema)
 	if err != nil {
@@ -186,18 +189,15 @@ func (s *Session) tryPointUpdate(ctx context.Context, statements []sql.Statement
 		return nil, false, nil
 	}
 	changes, err := plan.Run(ctx)
-	if err == nil {
-		err = ctx.Err()
-	}
 	if err != nil {
 		return nil, true, err
 	}
+	// A successful autocommit may already be durable when the caller cancels.
 	if dst == nil {
 		dst = new(ExecResult)
 	}
 	*dst = ExecResult{Changes: changes}
-	if err == nil {
-		d.recordCommitPosition(s.schema, dst)
-	}
+	s.schema.RecordMySQLFunctionResult(stmt, changes, 0)
+	d.recordCommitPosition(s.schema, dst)
 	return dst, true, nil
 }

@@ -82,8 +82,16 @@ func (c *blockCache) addHeapReader(key blockCacheKey, reader *BlockReader) {
 		if c.policy == BlockCacheCLOCK {
 			entry = s.heapClockVictim(reusable)
 		}
-		if entry == nil {
-			panic("heap block cache budget has no eviction victim")
+		if entry == nil || entry == reusable {
+			if reusable != nil {
+				if s.heapHand == reusable {
+					s.heapHand = reusable.Next()
+				}
+				s.heapLRU.Remove(reusable)
+			}
+			c.used.Add(int64(s.used - before))
+			s.admissionSkips.Add(1)
+			return
 		}
 		s.evicted = true
 		s.used -= len(entry.reader.data)
@@ -123,6 +131,9 @@ func (c *blockCache) addHeapReader(key blockCacheKey, reader *BlockReader) {
 // Called with the shard writer lock. One reused node remains attached to the
 // ring, but is already uncharged and absent from the lookup map during eviction.
 func (s *blockCacheShard) heapClockVictim(reusable *cachedHeapBlock) *cachedHeapBlock {
+	if s.heapLRU.Len() == 1 && s.heapLRU.Front() == reusable {
+		return nil
+	}
 	if s.heapHand == nil {
 		s.heapHand = s.heapLRU.Front()
 	}

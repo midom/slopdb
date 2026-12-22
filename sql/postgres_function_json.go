@@ -268,6 +268,12 @@ func postgresJSONFunctions() map[string]FunctionSpec {
 		case "raise_exception":
 			return NewNullValue(), fmt.Errorf("JSON value must not be null")
 		case "return_target":
+			if _, e := decodeJSONDocument(a[0]); e != nil {
+				return NewNullValue(), e
+			}
+			if _, e := parsePGJSONPath(postgresText(a[1])); e != nil {
+				return NewNullValue(), e
+			}
 			return a[0].WithSemanticType(TypeJSONB), nil
 		case "use_json_null":
 			copy := append([]Value(nil), a...)

@@ -1,7 +1,7 @@
 # Getting started with SlopDB
 
 Build from the repository root with Go 1.26.10 or newer (recommended toolchain:
-Go 1.27.3), then open a database:
+Go 1.27.5), then open a database:
 
 ```sh
 go build -o slopdb .

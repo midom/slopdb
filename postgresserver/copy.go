@@ -32,43 +32,63 @@ func (r *copyInput) Read(out []byte) (int, error) {
 		if r.done {
 			return 0, io.EOF
 		}
-		select {
-		case <-r.ctx.Done():
-			return 0, r.ctx.Err()
-		case packet, ok := <-r.client.incoming:
-			if !ok {
-				return 0, io.ErrUnexpectedEOF
+		packet, ok := r.client.incoming.pop(r.ctx)
+		if !ok {
+			if err := r.ctx.Err(); err != nil {
+				return 0, err
 			}
-			switch packet.kind {
-			case 'd':
-				r.pending = packet.body
-			case 'c':
-				if len(packet.body) != 0 {
-					return 0, errMalformed
-				}
-				r.done = true
-			case 'f':
-				m, err := decodeMessage(packet.kind, packet.body)
-				if err != nil {
-					return 0, err
-				}
-				return 0, &protocolError{"57014", "COPY from stdin failed: " + m.(*pgproto3.CopyFail).Message}
-			case 'H', 'S':
-				if len(packet.body) != 0 {
-					return 0, errMalformed
-				}
-			case 'X':
-				r.client.cancel()
-				return 0, io.ErrUnexpectedEOF
-			default:
-				return 0, &protocolError{"08P01", "unexpected message during COPY from stdin"}
+			return 0, io.ErrUnexpectedEOF
+		}
+		switch packet.kind {
+		case 'd':
+			r.pending = packet.body
+		case 'c':
+			if len(packet.body) != 0 {
+				return 0, errMalformed
 			}
+			r.done = true
+		case 'f':
+			m, err := decodeMessage(packet.kind, packet.body)
+			if err != nil {
+				return 0, err
+			}
+			return 0, &protocolError{"57014", "COPY from stdin failed: " + m.(*pgproto3.CopyFail).Message}
+		case 'H', 'S':
+			if len(packet.body) != 0 {
+				return 0, errMalformed
+			}
+		case 'X':
+			r.client.cancel()
+			return 0, io.ErrUnexpectedEOF
+		default:
+			return 0, &protocolError{"08P01", "unexpected message during COPY from stdin"}
 		}
 	}
 	n := copy(out, r.pending)
 	r.pending = r.pending[n:]
 	return n, nil
 }
+func validateCopyForceOptions(command *copyCommand, fields []field) error {
+	for _, options := range []map[string]bool{command.forceQuote, command.forceNull, command.forceNotNull} {
+		for name := range options {
+			if name == "*" {
+				continue
+			}
+			found := false
+			for _, f := range fields {
+				if strings.EqualFold(f.name, name) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return &protocolError{"42703", "unknown COPY option column " + name}
+			}
+		}
+	}
+	return nil
+}
+
 func (c *client) copyFields(ctx context.Context, command *copyCommand) ([]field, string, error) {
 	if command.query != "" {
 		p, err := c.prepare(ctx, command.query, nil)
@@ -79,7 +99,11 @@ func (c *client) copyFields(ctx context.Context, command *copyCommand) ([]field,
 		if len(p.params) > 0 || p.kind != "SELECT" {
 			return nil, "", &protocolError{"0A000", "COPY query must be an unparameterized SELECT"}
 		}
-		return append([]field(nil), p.fields...), p.native, nil
+		fields := append([]field(nil), p.fields...)
+		if err := validateCopyForceOptions(command, fields); err != nil {
+			return nil, "", err
+		}
+		return fields, p.native, nil
 	}
 	m := metadata{client: c, ctx: ctx, tables: map[string][]field{}}
 	fields, err := m.table(command.table, nil, 0)
@@ -115,21 +139,8 @@ func (c *client) copyFields(ctx context.Context, command *copyCommand) ([]field,
 		}
 		fields = selected
 	}
-	for _, options := range []map[string]bool{command.forceQuote, command.forceNull, command.forceNotNull} {
-		for name := range options {
-			if name == "*" {
-				continue
-			}
-			found := false
-			for _, f := range fields {
-				if f.name == name {
-					found = true
-				}
-			}
-			if !found {
-				return nil, "", &protocolError{"42703", "unknown COPY option column " + name}
-			}
-		}
+	if err := validateCopyForceOptions(command, fields); err != nil {
+		return nil, "", err
 	}
 	names := make([]string, len(fields))
 	for i, f := range fields {

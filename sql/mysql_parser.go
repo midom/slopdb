@@ -54,11 +54,20 @@ func (p *Parser) parseFunctionCall(name string) (Expression, error) {
 		return nil, err
 	}
 	f := &FuncCallExpr{Name: strings.ToUpper(name)}
-	if strings.EqualFold(p.cur.Value, "DISTINCT") {
+	if f.Name == "COUNT" && p.cur.Type == TokRParen {
+		return nil, fmt.Errorf("COUNT requires an argument or *")
+	}
+	if p.cur.Type == TokKeyword && p.cur.Value == "DISTINCT" {
 		f.Distinct = true
 		p.advance()
-	} else if strings.EqualFold(p.cur.Value, "ALL") {
+		if p.cur.Type == TokRParen {
+			return nil, fmt.Errorf("DISTINCT requires a function argument")
+		}
+	} else if p.cur.Type == TokKeyword && p.cur.Value == "ALL" {
 		p.advance()
+		if p.cur.Type == TokRParen {
+			return nil, fmt.Errorf("ALL requires a function argument")
+		}
 	}
 	concat := f.Name == "GROUP_CONCAT"
 	if concat && p.tok.options.MySQLQuoting {
@@ -81,6 +90,9 @@ func (p *Parser) parseFunctionCall(name string) (Expression, error) {
 			break
 		}
 		p.advance()
+		if p.cur.Type == TokRParen {
+			return nil, fmt.Errorf("expected function argument after comma")
+		}
 	}
 	if concat && strings.EqualFold(p.cur.Value, "ORDER") {
 		f.MySQLGroupConcat = true

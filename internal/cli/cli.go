@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"slopdb/db"
@@ -20,7 +21,9 @@ type cliState struct {
 	mode             string
 	nullStr          string
 	output           io.Writer
+	outputFile       io.WriteCloser
 	onceFile         io.WriteCloser
+	oncePrevOutput   io.Writer
 	echo             bool
 	trace            bool
 	timer            bool
@@ -506,10 +509,27 @@ func processSQLContent(content string) {
 	}
 }
 
+func closeCLIOutputFiles() {
+	if cliCfg.onceFile != nil {
+		_ = cliCfg.onceFile.Close()
+		cliCfg.onceFile = nil
+	}
+	if cliCfg.outputFile != nil {
+		_ = cliCfg.outputFile.Close()
+		cliCfg.outputFile = nil
+	}
+	cliCfg.oncePrevOutput = nil
+	cliCfg.output = os.Stdout
+}
+
 func handleOpen(cmd string) {
 	currentDBMu.Lock()
 	defer currentDBMu.Unlock()
 	if shuttingDown.Load() {
+		return
+	}
+	if currentNode != nil {
+		fmt.Fprintln(os.Stderr, "Error: cannot use .open while running a replicated node")
 		return
 	}
 	parts := strings.Fields(cmd)
@@ -523,6 +543,7 @@ func handleOpen(cmd string) {
 		}
 	}
 
+	tempDir := ""
 	if filePath == "" {
 		tmpDir, err := os.MkdirTemp("", "slopdb_mem_*")
 		if err != nil {
@@ -530,44 +551,75 @@ func handleOpen(cmd string) {
 			return
 		}
 		filePath = tmpDir
+		tempDir = tmpDir
 	}
-	// A different destination can be validated before releasing the current
-	// handle. Keep it usable when the replacement cannot be opened.
-	samePath := filePath == currentDBPath
-	if current, err := os.Stat(currentDBPath); err == nil {
-		if target, err := os.Stat(filePath); err == nil {
-			samePath = os.SameFile(current, target)
-		}
-	}
-	closeFirst := samePath || newFlag
-	if closeFirst && currentDB != nil {
-		if err := currentDB.Close(); err != nil {
-			fmt.Fprintf(os.Stderr, "Error closing database: %v\n", err)
-			return
-		}
-	}
-	if newFlag {
-		if err := os.RemoveAll(filePath); err != nil {
-			fmt.Fprintf(os.Stderr, "Error clearing database %q: %v\n", filePath, err)
-			return
+
+	samePath := false
+	if currentDB != nil && currentDBPath != "" && tempDir == "" {
+		curAbs, err1 := filepath.Abs(currentDBPath)
+		newAbs, err2 := filepath.Abs(filePath)
+		samePath = err1 == nil && err2 == nil && curAbs == newAbs
+		if !samePath {
+			current, currentErr := os.Stat(currentDBPath)
+			target, targetErr := os.Stat(filePath)
+			samePath = currentErr == nil && targetErr == nil && os.SameFile(current, target)
 		}
 	}
 
 	opt := currentDBOptions
-	next, err := db.Open(filePath, opt)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error opening %q: %v\n", filePath, err)
-		return
-	}
-	if !closeFirst && currentDB != nil {
-		if err := currentDB.Close(); err != nil {
-			_ = next.Close()
+	if samePath {
+		err := currentDB.Close()
+		currentDB = nil
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error closing database: %v\n", err)
 			return
 		}
+		if newFlag {
+			if err := os.RemoveAll(filePath); err != nil {
+				fmt.Fprintf(os.Stderr, "Error removing %q: %v\n", filePath, err)
+				return
+			}
+		}
+		nextDB, err := db.Open(filePath, opt)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error opening %q: %v\n", filePath, err)
+			return
+		}
+		currentDB = nextDB
+		currentDBPath = filePath
+		fmt.Fprintf(os.Stderr, "Opened database: %s\n", filePath)
+		return
 	}
-	currentDB = next
+
+	if newFlag && tempDir == "" {
+		if err := os.RemoveAll(filePath); err != nil {
+			fmt.Fprintf(os.Stderr, "Error removing %q: %v\n", filePath, err)
+			return
+		}
+	}
+
+	nextDB, err := db.Open(filePath, opt)
+	if err != nil {
+		if tempDir != "" {
+			_ = os.RemoveAll(tempDir)
+		}
+		fmt.Fprintf(os.Stderr, "Error opening %q: %v\n", filePath, err)
+		return
+	}
+
+	prevDB := currentDB
+	prevTemp := currentTempDir
+	currentDB = nextDB
 	currentDBPath = filePath
+	currentTempDir = tempDir
+	if prevDB != nil {
+		if closeErr := prevDB.Close(); closeErr != nil {
+			fmt.Fprintf(os.Stderr, "Error closing previous database: %v\n", closeErr)
+		}
+	}
+	if prevTemp != "" {
+		_ = os.RemoveAll(prevTemp)
+	}
 	fmt.Fprintf(os.Stderr, "Opened database: %s\n", filePath)
 }
 

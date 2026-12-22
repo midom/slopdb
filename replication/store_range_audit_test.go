@@ -72,6 +72,35 @@ func TestAsyncLogPrefixDeletionPreservesHistoryAnchor(t *testing.T) {
 	}
 }
 
+func TestAsyncLogConflictCanReplaceEntireRetainedSuffix(t *testing.T) {
+	tree, err := storage.NewLSMTree(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tree.Close() })
+	store := &diskStore{tree: tree, async: true}
+	hash := [32]byte{1}
+	if err := store.installSnapshotAnchor(5, hash); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreLog(&raft.Log{Index: 6, Term: 1, Type: raft.LogNoop}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteRange(6, 6); err != nil {
+		t.Fatal(err)
+	}
+	if anchor := readTestAnchor(t, store); anchor.Index != 5 || anchor.Hash != hash {
+		t.Fatalf("conflict truncation changed the snapshot anchor: %+v", anchor)
+	}
+	replacement := &raft.Log{Index: 6, Term: 2, Type: raft.LogNoop}
+	if err := store.StoreLog(replacement); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.historyHash(6); err != nil || got != chainedLogHash(hash, replacement) {
+		t.Fatalf("replacement used a different history: %x, %v", got, err)
+	}
+}
+
 func FuzzConsensusLogDecoder(f *testing.F) {
 	seed, err := encodeLog(&raft.Log{Index: 1, Term: 1, Type: raft.LogCommand, Data: []byte("body")})
 	if err != nil {

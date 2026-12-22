@@ -73,8 +73,13 @@ func (d *Database) commitPositionResult(schema *sql.Schema, stmt sql.Statement, 
 		return result
 	}
 	switch s := stmt.(type) {
-	case *sql.SelectStmt, *sql.UnionStmt, *sql.ShowStmt, *sql.ExplainStmt, *sql.BeginStmt, *sql.RollbackStmt, *sql.SavepointStmt:
+	case *sql.SelectStmt, *sql.UnionStmt, *sql.ShowStmt, *sql.ExplainStmt, *sql.BeginStmt, *sql.RollbackStmt, *sql.SavepointStmt,
+		*sql.SessionVariableStmt, *sql.SetIsolationStmt, *sql.SetConstraintsStmt:
 		return result
+	case *sql.NamespaceStmt:
+		if s.Operation == "use" || s.Operation == "search_path" {
+			return result
+		}
 	case *sql.PragmaStmt:
 		if sql.IsReplicaReadStatement(s) {
 			return result

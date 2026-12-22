@@ -12,6 +12,19 @@ import (
 	"time"
 )
 
+func TestMySQLDialectParserOnWire(t *testing.T) {
+	s := startTestServer(t, "tcp", Config{})
+	pool := s.open(t, "slopdb", "", "slopdb")
+	var arithmetic, bitwise, radix int
+	err := pool.QueryRow("SELECT 1--2, 5 | 4 & 1, 0b101 + 1; # trailing comment").Scan(&arithmetic, &bitwise, &radix)
+	if err != nil || arithmetic != 3 || bitwise != 5 || radix != 6 {
+		t.Fatalf("dialect results: %d, %d, %d, %v", arithmetic, bitwise, radix, err)
+	}
+	if err := pool.QueryRow("SELECT 1 LIMIT ?", -1).Scan(&arithmetic); err == nil {
+		t.Fatal("accepted a negative bound LIMIT")
+	}
+}
+
 func TestMySQLNamedLocksAcrossConnections(t *testing.T) {
 	s := startTestServer(t, "tcp", Config{})
 	pool := s.open(t, "slopdb", "", "slopdb")

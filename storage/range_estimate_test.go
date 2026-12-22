@@ -118,23 +118,31 @@ func TestRangeEstimateBlocksAndCompression(t *testing.T) {
 				var files int64
 				for _, slot := range view.files {
 					files++
-					it := slot.entry.reader.indexBlock.NewIterator()
+					entry, err := view.cache.acquire(slot.meta.Number)
+					if err != nil {
+						t.Fatal(err)
+					}
+					r := entry.reader
+					it := r.indexBlock.NewIterator()
 					for it.Valid() {
-						h, err := estimateHandle(slot.entry.reader, it)
+						h, err := estimateHandle(r, it)
 						if err != nil {
+							view.cache.release(entry)
 							t.Fatal(err)
 						}
 						expected += h.Size
 						// Test random offset routing at both edges of every block, including
 						// indexes spanning many restart intervals.
 						for _, offset := range []uint64{h.Offset, h.Offset + h.Size - 1} {
-							routed, err := blockAtOffset(slot.entry.reader, offset)
+							routed, err := blockAtOffset(r, offset)
 							if err != nil || routed != h {
+								view.cache.release(entry)
 								t.Fatalf("offset %d: %+v != %+v (%v)", offset, routed, h, err)
 							}
 						}
 						it.Next()
 					}
+					view.cache.release(entry)
 					if err := it.Err(); err != nil {
 						t.Fatal(err)
 					}
@@ -173,12 +181,20 @@ func TestRangeEstimateBlocksAndCompression(t *testing.T) {
 					for seed := int64(1); seed <= 32; seed++ {
 						e := rangeEstimator{ctx: context.Background(), view: view, snapshot: math.MaxUint64, countRows: true, rng: rand.New(rand.NewSource(seed))}
 						for _, slot := range view.files {
-							_, rows, _, blocks, err := e.table(slot.entry.reader, bounds.lower, bounds.upper)
+							entry, err := view.cache.acquire(slot.meta.Number)
+							if err != nil {
+								e.workspace.releaseBlocks()
+								t.Fatal(err)
+							}
+							_, rows, _, blocks, err := e.table(entry.reader, bounds.lower, bounds.upper)
+							view.cache.release(entry)
 							if err != nil || blocks > 10 {
+								e.workspace.releaseBlocks()
 								t.Fatalf("sample: blocks=%d, %v", blocks, err)
 							}
 							sum += rows
 						}
+						e.workspace.releaseBlocks()
 					}
 					if math.Abs(sum/32-bounds.rows) > bounds.rows*0.1 {
 						t.Fatalf("sample mean %.0f, expected %.0f", sum/32, bounds.rows)
@@ -273,7 +289,13 @@ func TestRangeEstimateErrorsAndConcurrentViews(t *testing.T) {
 	// visibility reads/cache. Errors must not turn into misleading zero sizes.
 	view, _ := l.acquireView()
 	slot := view.files[0]
-	handle, err := estimateHandle(slot.entry.reader, slot.entry.reader.indexBlock.NewIterator())
+	entry, err := l.tableCache.acquire(slot.meta.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := entry.reader
+	handle, err := estimateHandle(r, r.indexBlock.NewIterator())
+	l.tableCache.release(entry)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +312,8 @@ func TestRangeEstimateErrorsAndConcurrentViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A previous read can cache this block; diagnostics must invalidate it.
-	slot.entry.reader.verifyChanges = true
+	r.verifyChanges = true
+	l.tableCache.verifyChanges = true
 	if _, err := l.EstimateRangeBytes(context.Background(), nil, nil); err == nil {
 		t.Fatal("corrupt sample accepted")
 	}

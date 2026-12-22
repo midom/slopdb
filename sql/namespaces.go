@@ -128,6 +128,64 @@ func (s *Schema) saveNamespaces() error {
 	}
 	return s.write([]byte(namespacesPrefix), data)
 }
+func (s *Schema) orderSchemaDropTables(tables []string) []string {
+	inSet := make(map[string]bool, len(tables))
+	for _, t := range tables {
+		inSet[t] = true
+	}
+	// Kahn's topological sort: drop child tables before parents they reference.
+	inDegree := make(map[string]int, len(tables))
+	parentsOf := make(map[string][]string, len(tables))
+	for _, child := range tables {
+		info := s.tables[child]
+		if info == nil {
+			continue
+		}
+		seenParent := make(map[string]bool)
+		for _, fk := range tableForeignKeys(info) {
+			parent := fk.RefTable
+			if parent == child || !inSet[parent] || seenParent[parent] {
+				continue
+			}
+			seenParent[parent] = true
+			parentsOf[child] = append(parentsOf[child], parent)
+			inDegree[parent]++
+		}
+	}
+	var ready []string
+	for _, t := range tables {
+		if inDegree[t] == 0 {
+			ready = append(ready, t)
+		}
+	}
+	sort.Strings(ready)
+	ordered := make([]string, 0, len(tables))
+	for len(ready) > 0 {
+		curr := ready[0]
+		ready = ready[1:]
+		ordered = append(ordered, curr)
+		for _, parent := range parentsOf[curr] {
+			inDegree[parent]--
+			if inDegree[parent] == 0 {
+				ready = append(ready, parent)
+				sort.Strings(ready)
+			}
+		}
+	}
+	if len(ordered) < len(tables) {
+		emitted := make(map[string]bool, len(ordered))
+		for _, t := range ordered {
+			emitted[t] = true
+		}
+		for _, t := range tables {
+			if !emitted[t] {
+				ordered = append(ordered, t)
+			}
+		}
+	}
+	return ordered
+}
+
 func (s *Schema) ExecuteNamespace(stmt *NamespaceStmt) (*ResultSet, error) {
 	if len(stmt.Names) == 0 {
 		return nil, fmt.Errorf("schema name required")
@@ -181,21 +239,28 @@ func (s *Schema) ExecuteNamespace(stmt *NamespaceStmt) (*ResultSet, error) {
 		if !stmt.Cascade && (len(tables) > 0 || len(views) > 0) {
 			return nil, fmt.Errorf("schema %q is not empty", name)
 		}
-		sort.Strings(tables)
-		sort.Strings(views)
-		for _, n := range views {
-			if err := s.DropView(&DropViewStmt{View: n}); err != nil {
-				return nil, err
+		dropBody := func() error {
+			sort.Strings(tables)
+			sort.Strings(views)
+			for _, n := range views {
+				if err := s.DropView(&DropViewStmt{View: n}); err != nil {
+					return err
+				}
 			}
-		}
-		for _, n := range tables {
-			if err := s.DropTable(&DropTableStmt{Table: n}); err != nil {
-				return nil, err
+			ordered := s.orderSchemaDropTables(tables)
+			for _, n := range ordered {
+				if err := s.DropTable(&DropTableStmt{Table: n}); err != nil {
+					return err
+				}
 			}
+			s.namespaces = maps.Clone(s.namespaces)
+			delete(s.namespaces, name)
+			return s.saveNamespaces()
 		}
-		s.namespaces = maps.Clone(s.namespaces)
-		delete(s.namespaces, name)
-		return nil, s.saveNamespaces()
+		if !s.inTx {
+			return nil, s.ExecuteStatement(dropBody)
+		}
+		return nil, dropBody()
 	case "use":
 		if !s.namespaces[name] {
 			return nil, fmt.Errorf("unknown schema %q", stmt.Names[0])

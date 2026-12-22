@@ -57,7 +57,6 @@ type durabilityState struct {
 	certificate          *durableCertificate
 	publishedCertificate *durableCertificate
 	committed            uint64
-	changed              chan struct{}
 	pendingSince         time.Time
 	sealingIndex         uint64
 	postSealSince        time.Time
@@ -171,10 +170,6 @@ func (n *Node) advanceDurable(certificate *durableCertificate) {
 		n.durability.sealingIndex = 0
 		n.durability.postSealSince = time.Time{}
 	}
-	if n.durability.changed != nil {
-		close(n.durability.changed)
-	}
-	n.durability.changed = make(chan struct{})
 }
 func (n *Node) installCertificate(c *durableCertificate) error {
 	if err := validateCertificate(c, n.config.Token, n.cluster); err != nil {
@@ -203,11 +198,6 @@ func (n *Node) installCertificate(c *durableCertificate) error {
 	n.durability.publication.Lock()
 	defer n.durability.publication.Unlock()
 	n.durability.certificate = c
-
-	if n.durability.changed != nil {
-		close(n.durability.changed)
-	}
-	n.durability.changed = make(chan struct{})
 	return nil
 }
 func (n *Node) loadCertificate() error {
@@ -233,12 +223,23 @@ func (n *Node) noteUnstable(index uint64) {
 	}
 	n.durability.publication.Lock()
 	defer n.durability.publication.Unlock()
+	// Lag admission applies to the current leader's write pipeline. A follower
+	// applying a backlog has no local writes waiting to be sealed.
+	if runtime := n.raftNode(); runtime != nil && runtime.State() != raft.Leader {
+		return
+	}
 	if (n.durability.certificate == nil || index > n.durability.certificate.Body.Index) && n.durability.pendingSince.IsZero() {
 		n.durability.pendingSince = time.Now()
 	}
 	if n.durability.sealingIndex != 0 && index > n.durability.sealingIndex && n.durability.postSealSince.IsZero() {
 		n.durability.postSealSince = time.Now()
 	}
+}
+
+func (n *Node) resetDurabilityLag() {
+	n.durability.publication.Lock()
+	n.durability.pendingSince = time.Time{}
+	n.durability.publication.Unlock()
 }
 func (n *Node) checkDurabilityLag() error {
 	if !n.async() || n.config.MaxDurabilityLag == 0 {
@@ -271,6 +272,15 @@ func (n *Node) DurableToken() DurabilityToken {
 	return DurabilityToken{Cluster: n.cluster}
 }
 
+func (n *Node) currentPublishedCertificate() *durableCertificate {
+	n.durability.publication.Lock()
+	defer n.durability.publication.Unlock()
+	if n.durability.publishedCertificate != nil {
+		return n.durability.publishedCertificate
+	}
+	return n.durability.certificate
+}
+
 // WaitDurable makes the requested prefix stable on a voting majority. A returned
 // error does not undo an already acknowledged asynchronous transaction.
 func (n *Node) WaitDurable(ctx context.Context, token DurabilityToken) error {
@@ -279,6 +289,16 @@ func (n *Node) WaitDurable(ctx context.Context, token DurabilityToken) error {
 	}
 	if token.Cluster != n.cluster {
 		return ErrHistory
+	}
+	if token.Index > 0 && token.Term > 0 {
+		var entry raft.Log
+		if err := n.store.GetLog(token.Index, &entry); err == nil && entry.Term != token.Term {
+			return ErrHistory
+		} else if err != nil && errors.Is(err, raft.ErrLogNotFound) {
+			if cert := n.currentPublishedCertificate(); cert != nil && cert.Body.Index == token.Index && cert.Body.Term != token.Term {
+				return ErrHistory
+			}
+		}
 	}
 	if token.Index <= n.durableIndex() {
 		return nil
@@ -291,6 +311,12 @@ func (n *Node) WaitDurable(ctx context.Context, token DurabilityToken) error {
 	}
 	if token.Index > n.durableIndex() {
 		return fmt.Errorf("token is ahead of the durable prefix")
+	}
+	if token.Index > 0 && token.Term > 0 {
+		var entry raft.Log
+		if err := n.store.GetLog(token.Index, &entry); err == nil && entry.Term != token.Term {
+			return ErrHistory
+		}
 	}
 	return nil
 }
@@ -427,7 +453,7 @@ func (n *Node) sealDurable(ctx context.Context, snapshot, force bool) error {
 	}()
 	r := n.raftNode()
 	term := r.CurrentTerm()
-	value, _ := json.Marshal(command{Version: 1, Kind: "fence"})
+	value, _ := json.Marshal(command{Version: 1, Kind: "fence", Seal: true})
 	future := r.Apply(value, n.config.OperationTimeout)
 	if err := n.wait(ctx, future); err != nil {
 		return err
@@ -503,7 +529,13 @@ func (n *Node) sealDurable(ctx context.Context, snapshot, force bool) error {
 		err     error
 	}
 	responses := make(chan result, len(body.Peers))
-	requestCtx, cancel := context.WithCancel(ctx)
+	var requestCtx context.Context
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && n.config.OperationTimeout > 0 {
+		requestCtx, cancel = context.WithTimeout(ctx, n.config.OperationTimeout)
+	} else {
+		requestCtx, cancel = context.WithCancel(ctx)
+	}
 	defer cancel()
 	for _, member := range body.Configuration.Servers {
 		if member.Suffrage != raft.Voter {
@@ -564,7 +596,11 @@ func (n *Node) sealDurable(ctx context.Context, snapshot, force bool) error {
 					remoteVoters++
 					go func() { published <- n.postJSON(requestCtx, p.Control, "/v1/durability/publish", certificate, nil) }()
 				} else {
-					go func() { _ = n.postJSON(requestCtx, p.Control, "/v1/durability/publish", certificate, nil) }()
+					go func() {
+						nvCtx, nvCancel := context.WithTimeout(n.ctx, n.config.OperationTimeout)
+						defer nvCancel()
+						_ = n.postJSON(nvCtx, p.Control, "/v1/durability/publish", certificate, nil)
+					}()
 				}
 				break
 			}

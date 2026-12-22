@@ -18,6 +18,9 @@ type subqueryMembership struct {
 	values   map[string]bool
 	hasNull  bool
 	pairwise bool
+	hasText  bool
+	hasBlob  bool
+	hasNum   bool
 }
 
 // Resolve names lexically, including references inside nested query blocks.
@@ -321,6 +324,12 @@ func appendSubqueryMemoValue(buf []byte, value Value) []byte {
 	return buf
 }
 
+func (s *Schema) clearSelectMemoCaches() {
+	s.subqueryMemos = nil
+	s.existsMemos = nil
+	s.subquerySets = nil
+}
+
 func (s *Schema) clearSelectCaches() {
 	// Detach ownership before close, which otherwise prunes this slice while
 	// ranging it and could skip stores still open after errors/cancellation.
@@ -330,12 +339,11 @@ func (s *Schema) clearSelectCaches() {
 		disk.close()
 	}
 	clear(disks)
-	s.subqueryMemos = nil
-	s.existsMemos = nil
-	s.subquerySets = nil
+	s.clearSelectMemoCaches()
 	s.selectValues = nil
 	s.selectValueBytes = 0
 	s.likePatterns = nil
+	s.regexpPatterns = nil
 	s.mysqlRegexpPrograms = nil
 	s.fulltextQueries = nil
 	s.fulltextBindings = nil
@@ -442,6 +450,9 @@ func (s *Schema) membership(rs *ResultSet) *subqueryMembership {
 		} else {
 			m.values[string(s.appendEqualityKey(nil, v))] = true
 			m.pairwise = m.pairwise || membershipNeedsPairwise(v)
+			m.hasText = m.hasText || v.Type == ColText
+			m.hasBlob = m.hasBlob || v.Type == ColBlob
+			m.hasNum = m.hasNum || isNumeric(v)
 		}
 	}
 	if s.selectDepth > 0 && len(s.subquerySets) < 4096 {
@@ -455,9 +466,38 @@ func (s *Schema) membership(rs *ResultSet) *subqueryMembership {
 
 // These annotations make equality depend on both operands. Independently
 // normalized hash keys cannot implement a binary override, a chosen collation,
-// or an ENUM-to-number comparison.
+// an ENUM-to-number comparison, or conversion of the other operand to JSON.
 func membershipNeedsPairwise(value Value) bool {
-	return value.Binary || value.Collation != "" || value.EnumValue
+	return value.Binary || value.Collation != "" || value.EnumValue || value.Type == ColJSON
+}
+
+func (s *Schema) subqueryContains(rs *ResultSet, m *subqueryMembership, value Value) bool {
+	if value.Null {
+		return false
+	}
+	mysql := s.expressionMySQL()
+	pairwise := m.pairwise || membershipNeedsPairwise(value)
+	if mysql && s.collation != BinaryCollation {
+		// TEXT uses the database collation against TEXT but byte comparison
+		// against BLOB. A single hash key cannot capture both rules.
+		pairwise = pairwise || value.Type == ColText && m.hasBlob || value.Type == ColBlob && m.hasText
+	}
+	if !pairwise {
+		if m.values[string(s.appendEqualityKey(nil, value))] {
+			return true
+		}
+		mixed := isNumeric(value) && (m.hasText || m.hasBlob) || m.hasNum && (value.Type == ColText || value.Type == ColBlob)
+		if !mysql || !mixed {
+			return false
+		}
+	}
+	for _, row := range rs.Rows {
+		candidate := row[rs.Columns[0].Name]
+		if !candidate.Null && (pairwise || mysqlMixedNumericTypes(value.Type, candidate.Type)) && s.valueCompare(value, candidate) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func typedIndexEquality(expr Expression, info *TableInfo) bool {

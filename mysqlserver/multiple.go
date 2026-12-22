@@ -12,6 +12,7 @@ func splitCommands(query string, options sql.ParseOptions) []string {
 	tokenizer := sql.NewTokenizerWithOptions(query, options)
 	start, parens, blocks := 0, 0, 0
 	trigger, create := false, false
+	hasToken := false
 	var result []string
 	for tok := tokenizer.Next(); tok.Type != sql.TokEOF; tok = tokenizer.Next() {
 		if tok.Type == sql.TokLParen {
@@ -36,15 +37,18 @@ func splitCommands(query string, options sql.ParseOptions) []string {
 			}
 		}
 		if tok.Type == sql.TokSemicolon && parens == 0 && blocks == 0 {
-			if part := strings.TrimSpace(query[start:tok.Start]); part != "" {
-				result = append(result, part)
+			if hasToken {
+				result = append(result, strings.TrimSpace(query[start:tok.Start]))
 			}
 			start = tok.Start + 1
 			trigger, create = false, false
+			hasToken = false
+		} else {
+			hasToken = true
 		}
 	}
-	if part := strings.TrimSpace(query[start:]); part != "" {
-		result = append(result, part)
+	if hasToken {
+		result = append(result, strings.TrimSpace(query[start:]))
 	}
 	return result
 }

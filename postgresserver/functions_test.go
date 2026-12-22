@@ -2,13 +2,47 @@ package postgresserver
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"slopdb/sql"
 )
+
+func TestPostgresDialectPaginationOnWire(t *testing.T) {
+	s := startTestServer(t, "tcp", Config{})
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, s.dsn("slopdb", "", "slopdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+
+	for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeCacheStatement, pgx.QueryExecModeSimpleProtocol} {
+		var n int
+		if err := c.QueryRow(ctx, "SELECT 0b11 LIMIT ALL OFFSET NULL", mode).Scan(&n); err != nil || n != 3 {
+			t.Fatalf("mode %v: value %d, error %v", mode, n, err)
+		}
+		for _, test := range []struct{ query, code string }{
+			{"SELECT 1 LIMIT -1", "2201W"},
+			{"SELECT 1 OFFSET -1", "2201X"},
+		} {
+			_, err := c.Exec(ctx, test.query, mode)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != test.code {
+				t.Fatalf("mode %v, %s: expected %s, got %v", mode, test.query, test.code, err)
+			}
+		}
+	}
+	_, err = c.Exec(ctx, "SELECT 1 OFFSET $1", int64(-1))
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "2201X" {
+		t.Fatalf("expected 2201X from bound OFFSET, got %v", err)
+	}
+}
 
 func TestPostgresFunctionTypedMetadata(t *testing.T) {
 	s := startTestServer(t, "tcp", Config{})

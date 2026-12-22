@@ -82,6 +82,25 @@ func waitApplied(t *testing.T, n *Node, index uint64) {
 		}
 	}
 }
+
+func readAfterRejoin(ctx context.Context, n *Node, query string, options db.ExecOptions) (*db.ExecResult, error) {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		result, err := n.Database().ExecContextWithOptions(ctx, query, options)
+		// A late InstallSnapshot can interrupt reads. The restored prefix can
+		// also be visible before Raft learns the leader for bounded-staleness reads.
+		if !errors.Is(err, ErrRecovering) && !errors.Is(err, context.Canceled) && !errors.Is(err, ErrReplicaTooStale) {
+			return result, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("read unavailable after rejoin: %w (last read: %v)", ctx.Err(), err)
+		case <-ticker.C:
+		}
+	}
+}
+
 func assertCount(t *testing.T, n *Node, want int64) {
 	t.Helper()
 	result, e := n.Database().Exec("SELECT COUNT(*) AS n FROM items")

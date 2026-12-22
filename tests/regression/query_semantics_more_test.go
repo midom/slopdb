@@ -44,6 +44,24 @@ func TestSubqueryMembershipPairwiseCollation(t *testing.T) {
 	checkNumericGroupingAPIs(t, s.Session, "SELECT x.v IN (SELECT 'A') AS v FROM (SELECT BINARY 'A' AS v UNION ALL SELECT 'a') x", [][]int64{{1}, {1}})
 }
 
+func TestMySQLSubqueryMembershipMixedTypes(t *testing.T) {
+	s, exec := newCorrectnessSession(t, true)
+	exec("PRAGMA collation='NFC_CI'")
+	for _, query := range []string{
+		"SELECT 'a' IN (SELECT 'A') AS v",
+		"SELECT 'A' IN (SELECT CAST('A' AS BINARY)) AS v",
+		"SELECT 'a' NOT IN (SELECT CAST('A' AS BINARY)) AS v",
+		"SELECT CAST('A' AS BINARY) NOT IN (SELECT 'a') AS v",
+		"SELECT 'a' IN (SELECT CAST('A' AS BINARY) UNION ALL SELECT 'A') AS v",
+		"SELECT 5 IN (SELECT '05' UNION ALL SELECT 'x') AS v",
+		"SELECT '05' IN (SELECT 5) AS v",
+		"SELECT 9 NOT IN (SELECT '05') AS v",
+		"SELECT (9 NOT IN (SELECT '05' UNION ALL SELECT NULL)) IS NULL AS v",
+	} {
+		checkNumericGroupingAPIs(t, s.Session, query, [][]int64{{1}})
+	}
+}
+
 func TestRecursiveCTEStaticDescriptionAndDerivedJoin(t *testing.T) {
 	s, exec := newCorrectnessSession(t, false)
 	exec("CREATE TABLE one_row(id INTEGER PRIMARY KEY); INSERT INTO one_row VALUES(1)")

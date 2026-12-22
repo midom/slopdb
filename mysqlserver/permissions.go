@@ -3,13 +3,8 @@ package mysqlserver
 import (
 	"fmt"
 	"strings"
-
-	"slopdb/sql"
 )
 
-// SQL privilege enforcement is deliberately disabled. Authentication still
-// establishes a connection identity; schemas are isolated by catalog names.
-func (c *client) authorize(statement sql.Statement) error { return nil }
 func (c *client) switchDatabase(name string) error {
 	if err := c.session.RegisterRootSchemaAlias(c.ctx, c.server.config.Database); err != nil {
 		return err

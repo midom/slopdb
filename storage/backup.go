@@ -63,7 +63,7 @@ func (l *LSMTree) Backup(ctx context.Context, destination string) (err error) {
 	options.PageSize = 0
 	options.BlockSize = int(l.PageSize())
 	options.Dir = stage
-	options.DisableWAL = false
+	options.DisableWAL = true
 	options.DisableWALSync = false
 	options.ErrorIfExists = false
 	options.CreateIfNotExist = true
@@ -168,8 +168,8 @@ type IntegrityReport struct {
 
 // CheckIntegrity rereads every live SSTable without the decoded-block cache,
 // checking metadata, index and data block checksums and internal key ordering.
-// It opens immutable files while holding the version mutex, then releases it
-// before scanning so foreground writes continue.
+// It captures the live file set under the version mutex and defers unlinks
+// until it has opened the immutable files.
 func (l *LSMTree) CheckIntegrity(ctx context.Context) (report IntegrityReport, err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -221,43 +221,56 @@ func (l *LSMTree) CheckIntegrity(ctx context.Context) (report IntegrityReport, e
 		l.mu.Unlock()
 		return report, fmt.Errorf("MANIFEST: live file metadata mismatch")
 	}
+	// Hold unlinks briefly while opening each live SSTable by path outside l.mu.
+	l.holdUnlinks()
+	unlinksHeld := true
+	defer func() {
+		if unlinksHeld {
+			l.releaseUnlinks()
+		}
+	}()
+	metas := make([]FileMetaData, 0, fileCount)
 	for _, level := range l.levels {
 		for _, file := range level {
-			if err = ctx.Err(); err != nil {
-				l.mu.Unlock()
-				return report, err
-			}
-			name := fmt.Sprintf("%d.sst", file.Number)
-			reader, openErr := OpenSSTable(filepath.Join(l.dir, name))
-			if openErr != nil {
-				l.mu.Unlock()
-				return report, fmt.Errorf("SSTable %s: %w", name, openErr)
-			}
-			tables = append(tables, table{name: name, reader: reader, metadata: *file})
-			if reader.fileSize != file.FileSize {
-				l.mu.Unlock()
-				return report, fmt.Errorf("SSTable %s: size mismatch", name)
-			}
+			metas = append(metas, *file)
 		}
 	}
 	l.mu.Unlock()
+	for _, file := range metas {
+		if err = ctx.Err(); err != nil {
+			return report, err
+		}
+		name := fmt.Sprintf("%d.sst", file.Number)
+		reader, openErr := OpenSSTable(filepath.Join(l.dir, name))
+		if openErr != nil {
+			return report, fmt.Errorf("SSTable %s: %w", name, openErr)
+		}
+		tables = append(tables, table{name, reader, file})
+		if reader.fileSize != file.FileSize {
+			return report, fmt.Errorf("SSTable %s: size mismatch", name)
+		}
+	}
+	l.releaseUnlinks()
+	unlinksHeld = false
 	for _, t := range tables {
 		report.Tables++
 		it := t.reader.newIterator(true, false, false)
-		defer it.Close()
 		var previous InternalKey
 		var first InternalKey
 		var maxSeq uint64
 		havePrevious := false
 		for it.Valid() {
 			if err = ctx.Err(); err != nil {
+				it.Close()
 				return report, err
 			}
 			key := it.Key()
 			if key.OpType > kTypeRangeDelete {
+				it.Close()
 				return report, fmt.Errorf("SSTable %s: invalid internal key operation", t.name)
 			}
 			if havePrevious && previous.Compare(key) >= 0 {
+				it.Close()
 				return report, fmt.Errorf("SSTable %s: internal keys out of order", t.name)
 			}
 			previous = InternalKey{UserKey: append([]byte{}, key.UserKey...), SeqNum: key.SeqNum, OpType: key.OpType}
@@ -268,15 +281,18 @@ func (l *LSMTree) CheckIntegrity(ctx context.Context) (report IntegrityReport, e
 			if key.SeqNum > maxSeq {
 				maxSeq = key.SeqNum
 			}
-			if !NewBloomFilter(l.opt.BloomBitsKey).MayContain(t.reader.filterData, key.UserKey) {
+			if !bloomMayContain(t.reader.filterData, key.UserKey) {
+				it.Close()
 				return report, fmt.Errorf("SSTable %s: bloom filter false negative for key %q", t.name, key.UserKey)
 			}
 			report.Entries++
 			it.Next()
 		}
 		if err = it.Err(); err != nil {
+			it.Close()
 			return report, fmt.Errorf("SSTable %s: %w", t.name, err)
 		}
+		it.Close()
 		if first.Compare(t.metadata.Smallest) != 0 || previous.Compare(t.metadata.Largest) != 0 || first.Compare(t.reader.meta.Smallest) != 0 || previous.Compare(t.reader.meta.Largest) != 0 {
 			return report, fmt.Errorf("SSTable %s: key bounds mismatch", t.name)
 		}

@@ -177,8 +177,13 @@ func TestCountRangeCorruptionNeverReturnsPartialCount(t *testing.T) {
 	}
 	view, _ := l.acquireView()
 	slot := view.files[0]
-	r := slot.entry.reader
+	entry, err := l.tableCache.acquire(slot.meta.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := entry.reader
 	handle := r.pointIndex[len(r.pointIndex)/2].handle
+	l.tableCache.release(entry)
 	view.release()
 	path := filepath.Join(l.dir, fmt.Sprintf("%d.sst", slot.meta.Number))
 	f, err := os.OpenFile(path, os.O_RDWR, 0)

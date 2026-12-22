@@ -51,12 +51,16 @@ func (s *Server) binlogSnapshot(ctx context.Context) (*binlogSnapshot, error) {
 			s.binlogMu.Unlock()
 			return nil, err
 		}
+		sid, err := hex.DecodeString(metadata.SourceID)
+		if err != nil || len(sid) != 16 {
+			s.binlogMu.Unlock()
+			return nil, fmt.Errorf("invalid changefeed source ID")
+		}
 		reader, err := s.database.NewChangeReader(ctx, metadata.StartSequence)
 		if err != nil {
 			s.binlogMu.Unlock()
 			return nil, err
 		}
-		sid, _ := hex.DecodeString(metadata.SourceID)
 		serverID := crc32.ChecksumIEEE(sid)
 		if serverID == 0 {
 			serverID = 1
@@ -159,7 +163,11 @@ func (c *client) binlogControl(query string) (*db.ExecResult, bool, error) {
 				if err != nil {
 					return nil, true, fmt.Errorf("invalid heartbeat period")
 				}
-				c.replicationHeartbeat = time.Duration(n)
+				d := time.Duration(n)
+				if d > 0 && d < time.Millisecond {
+					d = time.Millisecond
+				}
+				c.replicationHeartbeat = d
 				return nil, true, nil
 			}
 			if name == "slave_uuid" || name == "replica_uuid" {
@@ -205,6 +213,8 @@ func (c *client) dumpBinlog(packet []byte) error {
 	if len(packet) < 10 {
 		return c.writeError(errMalformed)
 	}
+	c.streaming.Store(true)
+	defer c.streaming.Store(false)
 	position := binary.LittleEndian.Uint32(packet)
 	flags := binary.LittleEndian.Uint16(packet[4:])
 	name := string(packet[10:])

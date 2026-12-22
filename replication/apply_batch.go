@@ -67,14 +67,14 @@ func (n *Node) ApplyBatch(logs []*raft.Log) []interface{} {
 			if log.Type == raft.LogCommand {
 				writes, err = n.commandMutations(c)
 			}
+			if log.Type == raft.LogConfiguration {
+				n.configurationIndex.Store(log.Index)
+			}
 			if err == nil {
-				err = n.applyCheckpointWithBarrier(log.Index, log.Term, writes, c.Kind == "fence")
+				err = n.applyCheckpointWithBarrier(log.Index, log.Term, writes, c.Kind == "fence" && c.Seal)
 			}
 			if err != nil {
 				return fail(i, err)
-			}
-			if log.Type == raft.LogConfiguration {
-				n.configurationIndex.Store(log.Index)
 			}
 			continue
 		}

@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	sqldriver "database/sql/driver"
 	"errors"
 	"testing"
 
@@ -61,10 +62,10 @@ func TestResetPassesAdmissionContext(t *testing.T) {
 		return want
 	}})
 	t.Cleanup(func() { database.SetReplicationGuard(nil) })
-	if err := connection.ResetSession(ctx); !errors.Is(err, want) {
+	if err := connection.ResetSession(ctx); !errors.Is(err, want) || !errors.Is(err, sqldriver.ErrBadConn) {
 		t.Fatal(err)
 	}
 	if connection.IsValid() {
-		t.Fatal("failed reset left a closed native session reusable")
+		t.Fatal("failed reset left the driver connection reusable")
 	}
 }

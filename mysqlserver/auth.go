@@ -31,7 +31,15 @@ const (
 	capabilities                  = clientLocalFiles | clientLongPassword | clientFoundRows | clientLongFlag | clientConnectDB | clientProtocol41 | clientTransactions | clientSecureConnection | clientPluginAuth | clientConnectAttrs | clientPluginAuthLenenc | clientSessionTrack | clientCompress | clientMultiStatements | clientMultiResults | clientDeprecateEOF | clientOptionalMetadata
 	authPlugin                    = "mysql_native_password"
 	serverVersion                 = "5.7.44-SlopDB"
+	maxPreAuthPacketBytes         = 64 << 10
 )
+
+func (c *client) preAuthPacketLimit() int {
+	if c.server.config.MaxPacketBytes < maxPreAuthPacketBytes {
+		return c.server.config.MaxPacketBytes
+	}
+	return maxPreAuthPacketBytes
+}
 
 func (c *client) handshake() error {
 	if err := c.conn.SetDeadline(time.Now().Add(c.server.config.HandshakeTimeout)); err != nil {
@@ -52,6 +60,12 @@ func (c *client) handshake() error {
 	if c.server.config.TLSConfig != nil {
 		serverCapabilities |= clientSSL
 	}
+	// The wire ID also identifies the authenticated session to SQL and activity.
+	backendID, err := c.server.database.ReserveBackendID()
+	if err != nil {
+		return c.fail(1040, "08004", err.Error())
+	}
+	c.id = backendID
 	p := append([]byte{10}, serverVersion...)
 	p = append(p, 0)
 	p = append32(p, c.id)
@@ -70,7 +84,8 @@ func (c *client) handshake() error {
 	if err := c.writer.write(p); err != nil {
 		return err
 	}
-	response, next, err := readPacket(c.conn, c.writer.sequence, c.server.config.MaxPacketBytes)
+	preAuthLimit := c.preAuthPacketLimit()
+	response, next, err := readPacket(c.conn, c.writer.sequence, preAuthLimit)
 	if err != nil {
 		return err
 	}
@@ -100,7 +115,7 @@ func (c *client) handshake() error {
 		c.conn, c.writer.conn = secure, secure
 		// TLS records do not consume MySQL packet sequence numbers. Continue
 		// from SSLRequest (normally 1) with the encrypted response (normally 2).
-		response, next, err = readPacket(c.conn, next, c.server.config.MaxPacketBytes)
+		response, next, err = readPacket(c.conn, next, preAuthLimit)
 		if err != nil {
 			return err
 		}
@@ -155,7 +170,7 @@ func (c *client) handshake() error {
 		if err := c.writer.write(p); err != nil {
 			return err
 		}
-		auth, next, err = readPacket(c.conn, c.writer.sequence, c.server.config.MaxPacketBytes)
+		auth, next, err = readPacket(c.conn, c.writer.sequence, preAuthLimit)
 		if err != nil {
 			return err
 		}
@@ -168,7 +183,6 @@ func (c *client) handshake() error {
 	if !authenticated {
 		return c.fail(1045, "28000", "access denied")
 	}
-
 	c.selected = database
 	c.username = username
 	c.account = account
@@ -198,7 +212,7 @@ func (c *client) handshake() error {
 		return err
 	}
 	if c.capabilities&clientCompress != 0 {
-		compressed := newCompressedConn(c.conn)
+		compressed := newCompressedConnWithLimit(c.conn, c.server.config.MaxPacketBytes)
 		c.conn, c.writer.conn = compressed, compressed
 	}
 	return nil

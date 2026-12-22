@@ -269,6 +269,9 @@ func valueDecimal(v Value) (*big.Int, int, error) {
 
 func valueRational(v Value) *big.Rat {
 	if v.Type == ColReal {
+		if math.IsNaN(v.Real) || math.IsInf(v.Real, 0) {
+			return nil
+		}
 		return new(big.Rat).SetFloat64(v.Real)
 	}
 	n, s, err := valueDecimal(v)
@@ -278,7 +281,41 @@ func valueRational(v Value) *big.Rat {
 	return new(big.Rat).SetFrac(n, decimalPower(s))
 }
 
-func exactNumericCompare(a, b Value) int { return valueRational(a).Cmp(valueRational(b)) }
+func exactNumericCompare(a, b Value) int {
+	aNaN := a.Type == ColReal && math.IsNaN(a.Real)
+	bNaN := b.Type == ColReal && math.IsNaN(b.Real)
+	if aNaN || bNaN {
+		if aNaN && bNaN {
+			return 0
+		}
+		if aNaN {
+			return 1
+		}
+		return -1
+	}
+	if a.Type == ColReal && math.IsInf(a.Real, 0) {
+		if b.Type == ColReal && math.IsInf(b.Real, 0) {
+			if (a.Real > 0) == (b.Real > 0) {
+				return 0
+			}
+			if a.Real > 0 {
+				return 1
+			}
+			return -1
+		}
+		if a.Real > 0 {
+			return 1
+		}
+		return -1
+	}
+	if b.Type == ColReal && math.IsInf(b.Real, 0) {
+		if b.Real > 0 {
+			return -1
+		}
+		return 1
+	}
+	return valueRational(a).Cmp(valueRational(b))
+}
 
 func rationalDecimal(value *big.Rat, scale int) (Value, error) {
 	numerator := new(big.Int).Mul(value.Num(), decimalPower(scale))

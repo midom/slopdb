@@ -75,6 +75,9 @@ func (c *client) administration(query string) (*db.ExecResult, bool, error) {
 func (c *client) accountCommand(kind string, tokens []sql.Token) (*db.ExecResult, bool, error) {
 	c.server.accounts.writeMu.Lock()
 	defer c.server.accounts.writeMu.Unlock()
+	if err := c.server.refreshAccounts(c.ctx); err != nil {
+		return nil, true, err
+	}
 	if !c.hasPrivilege("*", "CREATE USER", false) {
 		return nil, true, accessDenied("CREATE USER")
 	}
@@ -184,6 +187,9 @@ func (c *client) accountCommand(kind string, tokens []sql.Token) (*db.ExecResult
 func (c *client) grantCommand(kind string, tokens []sql.Token) (*db.ExecResult, bool, error) {
 	c.server.accounts.writeMu.Lock()
 	defer c.server.accounts.writeMu.Unlock()
+	if err := c.server.refreshAccounts(c.ctx); err != nil {
+		return nil, true, err
+	}
 	on := -1
 	for i := 1; i < len(tokens); i++ {
 		if tokenWord(tokens, i, "ON") {
@@ -194,6 +200,11 @@ func (c *client) grantCommand(kind string, tokens []sql.Token) (*db.ExecResult, 
 	if on < 0 {
 		return nil, true, fmt.Errorf("expected ON in privilege statement")
 	}
+	i := on + 1
+	if i+2 >= len(tokens) || tokens[i+1].Type != sql.TokDot || tokens[i+2].Type != sql.TokStar {
+		return nil, true, fmt.Errorf("privileges require database.* or *.* scope")
+	}
+	scope := strings.ToLower(tokens[i].Value)
 	var privs []string
 	start := 1
 	for start < on {
@@ -207,7 +218,11 @@ func (c *client) grantCommand(kind string, tokens []sql.Token) (*db.ExecResult, 
 		}
 		name := strings.Join(words, " ")
 		if name == "ALL" || name == "ALL PRIVILEGES" {
-			privs = append(privs, mysqlPrivileges...)
+			for _, privilege := range mysqlPrivileges {
+				if scope == "*" || privilege != "CREATE USER" {
+					privs = append(privs, privilege)
+				}
+			}
 		} else if name == "USAGE" {
 		} else {
 			valid := name == "GRANT OPTION"
@@ -217,15 +232,13 @@ func (c *client) grantCommand(kind string, tokens []sql.Token) (*db.ExecResult, 
 			if !valid {
 				return nil, true, fmt.Errorf("unsupported privilege %q", name)
 			}
+			if name == "CREATE USER" && scope != "*" {
+				return nil, true, fmt.Errorf("CREATE USER requires global scope")
+			}
 			privs = append(privs, name)
 		}
 		start = end + 1
 	}
-	i := on + 1
-	if i+2 >= len(tokens) || tokens[i+1].Type != sql.TokDot || tokens[i+2].Type != sql.TokStar {
-		return nil, true, fmt.Errorf("privileges require database.* or *.* scope")
-	}
-	scope := strings.ToLower(tokens[i].Value)
 	i += 3
 	if !tokenWord(tokens, i, map[string]string{"GRANT": "TO", "REVOKE": "FROM"}[kind]) {
 		return nil, true, fmt.Errorf("expected account target")
@@ -256,8 +269,14 @@ func (c *client) grantCommand(kind string, tokens []sql.Token) (*db.ExecResult, 
 		if !c.hasPrivilege(scope, priv, true) {
 			return nil, true, accessDenied("GRANT " + priv)
 		}
+		if kind == "GRANT" && priv == "GRANT OPTION" {
+			grantOption = true
+		}
 	}
-	if grantOption && !c.isBootstrap() && !c.hasPrivilege(scope, "CREATE", true) {
+	if len(privs) == 0 && !grantOption {
+		return &db.ExecResult{}, true, nil
+	}
+	if grantOption && !c.hasPrivilege(scope, "GRANT OPTION", false) {
 		return nil, true, accessDenied("GRANT OPTION")
 	}
 	if err := c.adminCommit(); err != nil {
@@ -274,6 +293,15 @@ func (c *client) grantCommand(kind string, tokens []sql.Token) (*db.ExecResult, 
 		}
 		if account.Grants[scope] == nil {
 			account.Grants[scope] = make(map[string]bool)
+		}
+		if grantOption && !c.isBootstrap() && !account.Grants[scope]["GRANT OPTION"] {
+			// Grant option covers the entire scope, including existing grants.
+			grantor := next.Accounts[c.account]
+			for privilege, granted := range account.Grants[scope] {
+				if granted && !grantor.hasPrivilege(scope, privilege, true) {
+					return nil, true, accessDenied("GRANT OPTION")
+				}
+			}
 		}
 		for _, priv := range privs {
 			if kind == "GRANT" {
@@ -313,6 +341,9 @@ func (c *client) createDatabase(tokens []sql.Token) (*db.ExecResult, bool, error
 }
 
 func (c *client) showGrants(tokens []sql.Token) (*db.ExecResult, bool, error) {
+	if err := c.server.refreshAccounts(c.ctx); err != nil {
+		return nil, true, err
+	}
 	key := c.account
 	if len(tokens) > 2 {
 		if !tokenWord(tokens, 2, "FOR") {
@@ -323,6 +354,9 @@ func (c *client) showGrants(tokens []sql.Token) (*db.ExecResult, bool, error) {
 			return nil, true, fmt.Errorf("invalid SHOW GRANTS account")
 		}
 		key = accountKey(user, host)
+	}
+	if key != c.account && !c.hasPrivilege("*", "CREATE USER", false) {
+		return nil, true, accessDenied("SHOW GRANTS")
 	}
 	a := &c.server.accounts
 	a.mu.Lock()

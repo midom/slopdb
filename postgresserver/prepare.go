@@ -36,6 +36,9 @@ type field struct {
 	name string
 	oid  uint32
 }
+
+var postgresParseOptions = sql.DialectPostgreSQL.ParseOptions(sql.ParseOptions{})
+
 type prepared struct {
 	copy                   *copyCommand
 	stmt                   *db.Stmt
@@ -70,7 +73,7 @@ func typeName(name string) (string, uint32) {
 // tokens outside literals/identifiers. Repeated and reordered markers retain
 // their original PostgreSQL parameter positions.
 func translate(query string) (string, []int, map[int]uint32, error) {
-	tokenizer := sql.NewTokenizer(query)
+	tokenizer := sql.NewTokenizerWithOptions(query, postgresParseOptions)
 	var out strings.Builder
 	last := 0
 	var positions []int
@@ -88,7 +91,7 @@ func translate(query string) (string, []int, map[int]uint32, error) {
 		if number.Type != sql.TokInt || number.Start != start+1 {
 			return "", nil, nil, &protocolError{"0A000", "dollar-quoted SQL and nonnumeric dollar markers are unsupported"}
 		}
-		n, err := strconv.ParseInt(number.Value, 10, 32)
+		n, err := strconv.ParseInt(query[number.Start:end], 10, 32)
 		if err != nil || n < 1 || n > 65535 || len(positions) >= 65535 {
 			return "", nil, nil, &protocolError{"54000", "invalid or excessive PostgreSQL parameters"}
 		}

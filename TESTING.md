@@ -3,7 +3,7 @@
 Run from the repository root:
 
 The root and native benchmark modules require Go 1.26.10 or newer and recommend
-Go 1.27.3. CI tests the minimum supported release family with
+Go 1.27.5. CI tests the minimum supported release family with
 `GOTOOLCHAIN=local` as well as the current stable Go release.
 
 ```sh

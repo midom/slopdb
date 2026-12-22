@@ -6,10 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slopdb/db"
 	"slopdb/storage"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -158,6 +164,23 @@ func TestAsyncReplicaReclonesBeforeVoting(t *testing.T) {
 				t.Fatal(e)
 			}
 			exec(t, source, "INSERT INTO items VALUES(2,'while offline')")
+			var refused atomic.Bool
+			if network == "tcp" {
+				destination, err := url.Parse("http://" + strings.TrimPrefix(source.ControlAddress(), "tcp://"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				forward := httputil.NewSingleHostReverseProxy(destination)
+				proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/v1/snapshot" && refused.CompareAndSwap(false, true) {
+						http.Error(w, "snapshot temporarily unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					forward.ServeHTTP(w, r)
+				}))
+				defer proxy.Close()
+				configs[0].Join = "tcp://" + strings.TrimPrefix(proxy.URL, "http://")
+			}
 			restarted := openTestNode(t, configs[0])
 			deadline := time.NewTimer(15 * time.Second)
 			defer deadline.Stop()
@@ -168,24 +191,18 @@ func TestAsyncReplicaReclonesBeforeVoting(t *testing.T) {
 				case <-time.After(10 * time.Millisecond):
 				}
 			}
+			if network == "tcp" && !refused.Load() {
+				t.Fatal("the snapshot retry was not exercised")
+			}
 			restarted.fsmMu.Lock()
 			reused := restarted.dataDirectory == old
 			restarted.fsmMu.Unlock()
 			if reused {
 				t.Fatal("recovered node reused its volatile application state")
 			}
-			// Raft can still install a snapshot after the out-of-band clone has
-			// published its generation. Replacement cancels active SQL by design;
-			// retry that transition without masking other read failures.
-			for {
-				result, err := restarted.Database().ExecContextWithOptions(ctx, "SELECT COUNT(*) AS n FROM items", db.ExecOptions{ReadBarrier: db.ReadBarrierPrevious})
-				if errors.Is(err, context.Canceled) && ctx.Err() == nil {
-					continue
-				}
-				if err != nil || len(result.Rows) != 1 || result.Rows[0]["n"].Int != 2 {
-					t.Fatalf("re-clone did not retain certified view: %+v %v", result, err)
-				}
-				break
+			result, err := readAfterRejoin(ctx, restarted, "SELECT COUNT(*) AS n FROM items", db.ExecOptions{ReadBarrier: db.ReadBarrierPrevious})
+			if err != nil || len(result.Rows) != 1 || result.Rows[0]["n"].Int != 2 {
+				t.Fatalf("re-clone did not retain certified view: %+v %v", result, err)
 			}
 			if e := source.TransferLeadership(ctx, configs[0].ID); e != nil {
 				t.Fatal(e)

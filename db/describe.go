@@ -19,8 +19,14 @@ func (s *Session) DescribePreparedTypes(ctx context.Context, stmt *Stmt, options
 	if stmt == nil || stmt.db != s.db {
 		return sql.PreparedDescription{}, fmt.Errorf("statement belongs to another database")
 	}
+	if stmt.session != nil && stmt.session != s {
+		return sql.PreparedDescription{}, fmt.Errorf("statement belongs to another session")
+	}
 	if stmt.closed.Load() {
 		return sql.PreparedDescription{}, ErrStmtClosed
+	}
+	if stmt.generation != stmt.db.generation.Load() {
+		return sql.PreparedDescription{}, ErrSessionClosed
 	}
 	var result sql.PreparedDescription
 	err := s.readCatalog(ctx, func(schema *sql.Schema) error {

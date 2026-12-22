@@ -130,6 +130,10 @@ MySQL-style introspection remain dialect extensions. Supported CTEs, recursive
 CTEs, window functions and UPSERT now have their own feature documentation. Other unimplemented language features remain outside this
 subset.
 
+`ROLLBACK TO SAVEPOINT` releases locks acquired after the savepoint and restores
+any locks upgraded after it to their earlier mode. The transaction and its
+earlier locks remain active. This rule applies to each SlopDB SQL dialect.
+
 ## Stored definitions across dialects
 
 New views, triggers, DEFAULT expressions and CHECK constraints retain the SQL

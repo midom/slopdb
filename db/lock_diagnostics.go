@@ -92,6 +92,8 @@ func describeLockResource(resource string) (kind, description string) {
 		return "row", hex.EncodeToString([]byte(strings.TrimPrefix(resource, "row:")))
 	case strings.HasPrefix(resource, "unique:"):
 		return "unique", strings.TrimPrefix(resource, "unique:")
+	case strings.HasPrefix(resource, "unique-index:"):
+		return "unique", strings.TrimPrefix(resource, "unique-index:")
 	default:
 		return "other", resource
 	}
@@ -125,10 +127,14 @@ func (db *Database) lockDiagnosticError(owner *sql.Schema, request sql.LockReque
 }
 
 func (db *Database) lockSessionID(owner *sql.Schema) uint64 {
-	if db == nil || db.locks == nil || owner == nil {
+	if db == nil || owner == nil {
 		return 0
 	}
-	if state, ok := db.locks.states.Load(owner); ok {
+	locks := db.diagnosticLocks.Load()
+	if locks == nil {
+		return 0
+	}
+	if state, ok := locks.states.Load(owner); ok {
 		return state.(*ownerLocks).id
 	}
 	return 0
@@ -140,7 +146,10 @@ func (db *Database) SessionID() uint64 {
 	if db == nil || db.closed.Load() {
 		return 0
 	}
-	return db.lockSessionID(db.schema)
+	db.mu.Lock()
+	schema := db.schema
+	db.mu.Unlock()
+	return db.lockSessionID(schema)
 }
 
 // SessionID returns this session's database-local diagnostic ID, or 0 after

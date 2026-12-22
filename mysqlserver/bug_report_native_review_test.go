@@ -60,7 +60,7 @@ func TestBugReportNativeMySQLReference(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	pool.SetMaxOpenConns(1)
-	mustExec(t, pool, `CREATE USER 'slopdb'@'localhost' IDENTIFIED WITH mysql_native_password BY ''`)
+	mustExec(t, pool, `CREATE USER 'slopdb'@'localhost' IDENTIFIED WITH caching_sha2_password BY ''`)
 	mustExec(t, pool, `GRANT ALL ON *.* TO 'slopdb'@'localhost'`)
 	mustExec(t, pool, `CREATE DATABASE original_db`)
 	mustExec(t, pool, `CREATE DATABASE app`)
@@ -104,8 +104,10 @@ func TestBugReportNativeMySQLReference(t *testing.T) {
 	mustExec(t, pool, `INSERT INTO streamed VALUES(1)`)
 	var file, doDB, ignoreDB, gtid string
 	var position uint64
-	if err := pool.QueryRow(`SHOW MASTER STATUS`).Scan(&file, &position, &doDB, &ignoreDB, &gtid); err != nil {
-		t.Fatal(err)
+	if err := pool.QueryRow(`SHOW BINARY LOG STATUS`).Scan(&file, &position, &doDB, &ignoreDB, &gtid); err != nil {
+		if fallback := pool.QueryRow(`SHOW MASTER STATUS`).Scan(&file, &position, &doDB, &ignoreDB, &gtid); fallback != nil {
+			t.Fatalf("read binary log status: %v; legacy syntax: %v", err, fallback)
+		}
 	}
 	connect := func() *rawClient {
 		conn, err := net.DialTimeout("unix", socket, 3*time.Second)
@@ -122,7 +124,7 @@ func TestBugReportNativeMySQLReference(t *testing.T) {
 		p = append32(p, 1<<20)
 		p = append(p, 45)
 		p = append(p, make([]byte, 23)...)
-		p = append(p, []byte("slopdb\x00\x00mysql_native_password\x00")...)
+		p = append(p, []byte("slopdb\x00\x00caching_sha2_password\x00")...)
 		if err := c.writer.write(p); err != nil {
 			t.Fatal(err)
 		}

@@ -46,8 +46,9 @@ A named password environment variable must exist; an explicitly empty value
 permits passwordless login. Authentication uses `mysql_native_password`. There
 is a configured bootstrap account with full access. `CREATE USER`, `ALTER USER`,
 `DROP USER`, `GRANT`, `REVOKE` and `SHOW GRANTS` manage persistent additional accounts.
-Permission checks are currently disabled: authenticated accounts can access all
-schemas. Grant metadata remains available for compatibility. Password hashes and
+Account management requires global `CREATE USER`, and delegating or revoking a
+grant requires the relevant privilege with `GRANT OPTION`. Ordinary SQL access
+continues to cover all schemas for authenticated accounts. Password hashes and
 grant metadata share the database's normal
 WAL durability. The bootstrap account remains configured by startup flags and
 cannot be changed through SQL. Supported account hosts are exact addresses,

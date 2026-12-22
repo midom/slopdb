@@ -2,7 +2,7 @@ module slopdb
 
 go 1.26.10
 
-toolchain go1.27.3
+toolchain go1.27.5
 
 require (
 	github.com/chzyer/readline v1.5.1

@@ -7,23 +7,40 @@ import (
 
 // A non-overlapping level needs one active SSTable iterator. Opening later
 // files is deferred until traversal reaches them; small LIMITs read no blocks
-// from files beyond their result range. The read view owns every file handle.
+// from files beyond their result range. Table handles are acquired from the
+// table cache on demand and released when advancing or closing.
 type levelIterator struct {
+	view     *readView
 	reusable bool
 	files    []viewFile
 	index    int
+	entry    *cacheEntry
 	iter     *SSTableIterator
 	err      error
 }
 
-func (it *levelIterator) open(index int) {
+func (it *levelIterator) releaseCurrent() {
 	if it.iter != nil {
 		it.iter.Close()
+		it.iter = nil
 	}
+	if it.entry != nil {
+		it.view.cache.release(it.entry)
+		it.entry = nil
+	}
+}
+
+func (it *levelIterator) open(index int) {
+	it.releaseCurrent()
 	it.index = index
-	it.iter = nil
 	if index >= 0 && index < len(it.files) {
-		it.iter = it.files[index].entry.reader.newIterator(false, true, it.reusable)
+		entry, err := it.view.acquireFile(it.files[index].meta.Number)
+		if err != nil {
+			it.err = err
+			return
+		}
+		it.entry = entry
+		it.iter = entry.reader.newIterator(false, true, it.reusable)
 	}
 }
 func (it *levelIterator) Valid() bool { return it.err == nil && it.iter != nil && it.iter.Valid() }
@@ -95,15 +112,12 @@ func (it *levelIterator) SeekToLast() {
 func (it *levelIterator) RangeTombstones() []KeyValue {
 	var ranges []KeyValue
 	for _, file := range it.files {
-		ranges = append(ranges, file.entry.reader.rangeDeletes...)
+		ranges = append(ranges, file.meta.rangeDeletes...)
 	}
 	return ranges
 }
 func (it *levelIterator) Close() {
-	if it.iter != nil {
-		it.iter.Close()
-	}
-	it.iter = nil
+	it.releaseCurrent()
 }
 
 type boundedIterator struct {
@@ -116,9 +130,16 @@ type boundedIterator struct {
 // beyond a boundary so changing direction restores the last in-range entry.
 func BoundIterator(it Iterator, lower, upper []byte) Iterator {
 	bounded := &boundedIterator{Iterator: it, lower: lower, upper: upper}
-	bounded.afterUpper = !bounded.Valid()
+	if !it.Valid() {
+		bounded.afterUpper = true
+	} else if lower != nil && bytes.Compare(it.Key().UserKey, lower) < 0 {
+		bounded.beforeLower = true
+	} else if upper != nil && bytes.Compare(it.Key().UserKey, upper) >= 0 {
+		bounded.afterUpper = true
+	}
 	return bounded
 }
+func (it *boundedIterator) Err() error { return IteratorError(it.Iterator) }
 func (it *boundedIterator) Valid() bool {
 	return it.Iterator.Valid() &&
 		(it.lower == nil || bytes.Compare(it.Iterator.Key().UserKey, it.lower) >= 0) &&
@@ -140,8 +161,10 @@ func (it *boundedIterator) Next() {
 	if it.afterUpper {
 		return
 	}
-	if it.Iterator.Valid() && bytes.Compare(it.Iterator.Key().UserKey, it.lower) < 0 {
+	if it.Iterator.Valid() && it.lower != nil && bytes.Compare(it.Iterator.Key().UserKey, it.lower) < 0 {
 		it.Iterator.Seek(it.lower)
+		it.beforeLower = false
+		it.afterUpper = !it.Valid()
 		return
 	}
 	it.Iterator.Next()
@@ -168,7 +191,6 @@ func (it *boundedIterator) Prev() {
 }
 func (it *boundedIterator) SeekToLast() {
 	if it.upper != nil {
-		it.Iterator.Seek(it.upper)
 		it.beforeLower = false
 		it.afterUpper = true
 		it.Prev()

@@ -54,7 +54,7 @@ See the [documentation](#documentation) for feature details and restrictions.
 ## Quick start
 
 Build from the repository root with Go 1.26.10 or newer. The module recommends
-Go 1.27.3 through its toolchain directive; ordinary `go` commands can download
+Go 1.27.5 through its toolchain directive; ordinary `go` commands can download
 that toolchain automatically:
 
 ```sh

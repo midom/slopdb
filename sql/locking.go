@@ -72,6 +72,12 @@ func (s *Schema) SetLockHandler(handler func(LockRequest) error) { s.lockHandler
 // SetLockGroupHandler installs atomic acquisition for rows in a join result.
 func (s *Schema) SetLockGroupHandler(handler func([]LockRequest) error) { s.lockGroupHandler = handler }
 
+// SetSavepointLockHandlers associates each SQL savepoint with the owner's lock
+// journal. Rollback releases later locks after restoring the transactional state.
+func (s *Schema) SetSavepointLockHandlers(checkpoint func() int, restore func(int)) {
+	s.lockCheckpoint, s.lockRestore = checkpoint, restore
+}
+
 func (s *Schema) requestRowLocks(keys []string, lock *SelectLock) error {
 	if s.replicaReadOnly {
 		return fmt.Errorf("locking reads require the Raft leader")

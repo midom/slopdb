@@ -1,6 +1,21 @@
 package sql
 
-import "math"
+import (
+	"errors"
+	"math"
+)
+
+var (
+	ErrNegativeLimit  = errors.New("LIMIT must not be negative")
+	ErrNegativeOffset = errors.New("OFFSET must not be negative")
+)
+
+func negativePaginationError(offset bool) error {
+	if offset {
+		return ErrNegativeOffset
+	}
+	return ErrNegativeLimit
+}
 
 // limitWindow saturates the number of rows needed before OFFSET is applied.
 // Overflow must never wrap a large window into zero or a negative scan bound.

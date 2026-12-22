@@ -69,6 +69,7 @@ type command struct {
 	Writes   []storage.Mutation
 	PageSize int64
 	Peer     *Peer
+	Seal     bool `json:",omitempty"`
 }
 type Node struct {
 	learnerDurable                  *learnerDurableDelivery // workMu protects lifetime and pending notices
@@ -82,6 +83,9 @@ type Node struct {
 	durability                      durabilityState
 	raftPointer                     atomic.Pointer[raft.Raft]
 	recovering                      atomic.Bool
+	draining                        atomic.Bool
+	httpClientMu                    sync.Mutex
+	httpTransports                  map[string]*http.Transport
 	generationMu                    sync.Mutex
 	snapshotRefs                    map[*storage.LSMTree]int
 	retired                         map[*storage.LSMTree]string
@@ -234,9 +238,17 @@ func Open(ctx context.Context, config Config) (node *Node, err error) {
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
 	n := &Node{config: config, ctx: lifetime, cancel: cancel, rootLock: lock, promoting: make(map[string]bool), snapshotRefs: make(map[*storage.LSMTree]int), retired: make(map[*storage.LSMTree]string)}
+	var raftListener, controlListener net.Listener
 	defer func() {
 		if err != nil {
 			_ = n.Close()
+			// Early setup can fail before the server or transport owns a listener.
+			if raftListener != nil {
+				_ = raftListener.Close()
+			}
+			if controlListener != nil {
+				_ = controlListener.Close()
+			}
 		}
 	}()
 	var meta nodeMetadata
@@ -315,16 +327,9 @@ func Open(ctx context.Context, config Config) (node *Node, err error) {
 	n.address = address
 	controlListener, control, e := listenEndpoint(config.ControlListen, config.ControlAdvertise)
 	if e != nil {
-		raftListener.Close()
 		return nil, e
 	}
 	n.control = control
-	defer func() {
-		if err != nil {
-			raftListener.Close()
-			controlListener.Close()
-		}
-	}()
 	if !fresh && (meta.Address != address.String() || meta.Control != control.String()) {
 		return nil, fmt.Errorf("restart must retain the persisted Raft and control endpoints")
 	}
@@ -358,6 +363,7 @@ func Open(ctx context.Context, config Config) (node *Node, err error) {
 	}
 	stream := newStream(raftListener, address, config.Token, n.cluster, config.TLSConfig, config.ClientTLSConfig)
 	n.transport = raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{Stream: stream, MaxPool: 4, Timeout: config.OperationTimeout, Logger: logger})
+	clonedOnJoin := false
 	if fresh && config.Join != "" {
 		response, e := n.request(ctx, config.Join, http.MethodGet, "/v1/snapshot", nil)
 		if e != nil {
@@ -368,6 +374,7 @@ func Open(ctx context.Context, config Config) (node *Node, err error) {
 		if e != nil {
 			return nil, e
 		}
+		clonedOnJoin = true
 	}
 	data, e := generation(config.Directory)
 	if os.IsNotExist(e) {
@@ -433,7 +440,7 @@ func Open(ctx context.Context, config Config) (node *Node, err error) {
 	raftConfig.LocalID = raft.ServerID(config.ID)
 	raftConfig.Logger = logger
 	raftConfig.TrailingLogs = 0
-	raftConfig.NoSnapshotRestoreOnStart = false
+	raftConfig.NoSnapshotRestoreOnStart = clonedOnJoin
 	if config.LogsOnly {
 		// Pre-vote keeps failed local campaigns from increasing the term.
 		// The logs-only transport refuses both election RPCs and TimeoutNow.
@@ -523,7 +530,7 @@ func (n *Node) checkReadyLeader(ctx context.Context) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if n.recovering.Load() || n.raftNode() == nil {
+	if n.recovering.Load() || n.draining.Load() || n.raftNode() == nil {
 		return 0, ErrRecovering
 	}
 	if e := n.failure(); e != nil {
@@ -542,7 +549,7 @@ func (n *Node) checkReadyLeader(ctx context.Context) (uint64, error) {
 // Transaction control observes no database rows. Its commit writes still pass
 // through propose, which waits for quorum replication and native application.
 func (n *Node) checkSQLControl(ctx context.Context) error {
-	if durableBarrier(n.readBarrier(ctx)) || durableBarrier(n.config.ReadBarrier) {
+	if durableBarrier(n.readBarrier(ctx)) {
 		return n.checkDurableReadHealth(ctx)
 	}
 	_, err := n.checkReadyLeader(ctx)
@@ -716,7 +723,7 @@ func (n *Node) Apply(log *raft.Log) interface{} {
 		n.fail(err)
 		return err
 	}
-	return n.applyCheckpointWithBarrier(log.Index, log.Term, batch, c.Kind == "fence")
+	return n.applyCheckpointWithBarrier(log.Index, log.Term, batch, c.Kind == "fence" && c.Seal)
 }
 func (n *Node) applyCheckpoint(index, term uint64, batch []storage.Mutation) error {
 	return n.applyCheckpointWithBarrier(index, term, batch, false)
@@ -735,18 +742,21 @@ func (n *Node) applyCheckpointWithBarrier(index, term uint64, batch []storage.Mu
 		n.fail(e)
 		return e
 	}
-	// Register exact historical versions before exposing the application
-	// checkpoint to certificate receivers and waiters.
+	// Register exact historical versions and HMAC position before exposing the
+	// applied index to AckedPosition/waitApplied and certificate receivers.
 	if !n.async() || barrier {
 		n.captureDurableView(index, term, !n.async())
 	}
+	n.publishPosition(index, term)
 	n.appliedTerm.Store(term)
 	n.applied.Store(index)
-	n.publishPosition(index, term)
 	n.notifyApplied()
 	n.noteUnstable(index)
 	return nil
 }
+
+// StoreConfiguration handles standalone configuration application. Raft sends
+// configuration entries to ApplyBatch when it uses the batching FSM.
 func (n *Node) StoreConfiguration(index uint64, _ raft.Configuration) {
 	n.fsmMu.Lock()
 	defer n.fsmMu.Unlock()
@@ -758,9 +768,8 @@ func (n *Node) StoreConfiguration(index uint64, _ raft.Configuration) {
 		n.fail(e)
 		return
 	}
-	if e := n.applyCheckpoint(index, log.Term, nil); e == nil {
-		n.configurationIndex.Store(index)
-	}
+	n.configurationIndex.Store(index)
+	_ = n.applyCheckpoint(index, log.Term, nil)
 }
 func (n *Node) monitor() {
 	defer n.workers.Done()
@@ -780,6 +789,7 @@ func (n *Node) monitor() {
 			n.writeTerm.Store(0)
 			n.readyTerm.Store(0)
 			if wasLeader {
+				n.resetDurabilityLag()
 				_ = n.database.WithReplicaStopped(func() error { return nil })
 			}
 			wasLeader = false
@@ -797,16 +807,26 @@ func (n *Node) monitor() {
 		}
 		n.readyTerm.Store(0)
 		n.writeTerm.Store(0)
-		if e := n.database.WithReplicaStopped(func() error { return nil }); e != nil {
-			n.fail(e)
+		n.resetDurabilityLag()
+		n.draining.Store(true)
+		drainErr := n.database.WithReplicaStopped(func() error { return nil })
+		n.draining.Store(false)
+		if drainErr != nil {
+			n.fail(drainErr)
 			return
 		}
 		if e := n.propose(command{Version: 1, Kind: "fence"}, nil); e != nil {
 			continue
 		}
-		n.fsmMu.Lock()
-		e := n.database.ReloadReplicaCatalog()
-		n.fsmMu.Unlock()
+		// Maintain consistent lock order (draining -> WithReplicaStopped -> fsmMu)
+		// to prevent AB-BA deadlocks with concurrent follower/durable SQL reads.
+		n.draining.Store(true)
+		e := n.database.WithReplicaStopped(func() error {
+			n.fsmMu.Lock()
+			defer n.fsmMu.Unlock()
+			return n.database.ReloadReplicaCatalogLocked()
+		})
+		n.draining.Store(false)
 		if e != nil {
 			n.fail(e)
 			return
@@ -827,9 +847,12 @@ func (n *Node) monitor() {
 			continue
 		}
 		// Snapshot the complete seed and any abandoned index cleanup before admitting SQL.
-		if e := n.takeStableSnapshot(n.ctx); e != nil {
+		snapCtx, snapCancel := context.WithTimeout(n.ctx, n.config.OperationTimeout)
+		snapErr := n.takeStableSnapshot(snapCtx)
+		snapCancel()
+		if snapErr != nil {
 			n.durability.publication.Lock()
-			n.durability.lastError = e.Error()
+			n.durability.lastError = snapErr.Error()
 			n.durability.publication.Unlock()
 			n.writeTerm.Store(0)
 			continue
@@ -871,6 +894,7 @@ func (n *Node) Close() error {
 		if n.httpServer != nil {
 			_ = n.httpServer.Close()
 		}
+		n.closeControlTransports()
 		if n.raftNode() != nil {
 			n.closeErr = errors.Join(n.closeErr, n.raftNode().Shutdown().Error())
 		}

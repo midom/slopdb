@@ -2,7 +2,7 @@ module slopdb-tpch-duckdb
 
 go 1.26.10
 
-toolchain go1.27.3
+toolchain go1.27.5
 
 require github.com/duckdb/duckdb-go/v2 v2.10506.0
 

@@ -247,12 +247,15 @@ func (db *Database) execAdmittedStatementsInto(ctx context.Context, stmts []sql.
 	var err error
 	var result *ExecResult
 	executor := &statementExecutor{schema: schema, parseOptions: schema.Dialect().ParseOptions(db.ParseOptions()), resultTarget: dst, selectTarget: selectTarget}
-	var lockDeadline time.Time
 	admitEach := hasReadBarrierSetting(stmts)
 	for _, stmt := range stmts {
+		var lockDeadline time.Time
 		sourceStatement := stmt
 		if stmt == nil {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		statementCtx := ctx
 		if guard := db.replication.Load(); guard != nil && guard.ReadSnapshot != nil {
@@ -346,13 +349,16 @@ func (db *Database) execAdmittedStatementsInto(ctx context.Context, stmts []sql.
 					if reuse {
 						ctx = context.WithValue(ctx, reuseReadSnapshotKey{}, false)
 					}
-					if err != nil {
+					if err != nil && errors.Is(err, sql.ErrConflict) {
 						_ = schema.Rollback()
 					}
 				}
 			}
 			if err == nil {
 				stmt, err = schema.ResolveNamespaces(sourceStatement)
+			}
+			if err == nil {
+				err = ctx.Err()
 			}
 			if err == nil && onlineIndexStatement(schema, stmt) {
 				result, err = db.execOnlineIndex(ctx, schema, stmt, lockTimeout, &lockDeadline)
@@ -395,7 +401,10 @@ func (db *Database) execAdmittedStatementsInto(ctx context.Context, stmts []sql.
 				if lockDeadline.IsZero() {
 					lockDeadline = time.Now().Add(lockTimeout)
 				}
-				policy, _ := indexPublicationPolicy(ctx, schema, stmt)
+				var policy *time.Duration
+				if waiting.request.Exclusive {
+					policy, _ = indexPublicationPolicy(ctx, schema, stmt)
+				}
 				if err := db.waitForLockPolicy(ctx, schema, waiting.request, lockDeadline, policy); err != nil {
 					if errors.Is(err, ErrDeadlock) {
 						_ = schema.Rollback()
@@ -429,9 +438,9 @@ func (db *Database) execAdmittedStatementsInto(ctx context.Context, stmts []sql.
 			}
 			break
 		}
-		if err := ctx.Err(); err != nil && !db.publicationCommitWon(schema, ctx) {
-			return nil, err
-		}
+		// The executor has completed this statement. A cancellation racing
+		// with its return cannot undo a published write. Check again before
+		// starting the next statement in the batch.
 		if result != nil {
 			result.Profile = schema.QueryProfile()
 		}

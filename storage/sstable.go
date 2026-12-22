@@ -47,12 +47,54 @@ func SSTableZstdWindowSizeForBlock(blockSize int64) int64 {
 }
 
 type FileMetaData struct {
-	Number          uint64
-	FileSize        uint64
-	Smallest        InternalKey
-	Largest         InternalKey
-	AllowedSeeks    int32
-	hasRangeDeletes bool // Runtime metadata; MANIFEST encoding stays unchanged.
+	Number              uint64
+	FileSize            uint64
+	Smallest            InternalKey
+	Largest             InternalKey
+	AllowedSeeks        int32
+	hasRangeDeletes     bool       // Runtime metadata; MANIFEST encoding stays unchanged.
+	maxSeq              uint64     // Runtime metadata populated on open/write.
+	sequenceBoundsKnown bool       // Runtime metadata populated on open/write.
+	pointIndexBytes     int64      // Runtime metadata populated on open/write.
+	indexBytes          int        // Runtime metadata populated on open/write.
+	filterBytes         int        // Runtime metadata populated on open/write.
+	rangeDeletes        []KeyValue // Runtime metadata populated on open/write.
+}
+
+func (f *FileMetaData) populateFromReader(r *SSTableReader) {
+	f.maxSeq = r.maxSeq
+	f.sequenceBoundsKnown = r.sequenceBoundsKnown
+	f.pointIndexBytes = r.pointIndexBytes()
+	f.indexBytes = len(r.indexData)
+	f.filterBytes = len(r.filterData)
+	f.rangeDeletes = r.rangeDeletes
+	f.hasRangeDeletes = len(r.rangeDeletes) > 0
+}
+
+func (f *FileMetaData) rangeDeleteSeq(key []byte, snapshot uint64) uint64 {
+	var rd uint64
+	for _, kv := range f.rangeDeletes {
+		if kv.Key.SeqNum <= snapshot && kv.Key.SeqNum > rd && bytes.Compare(key, kv.Key.UserKey) >= 0 && bytes.Compare(key, kv.Value) < 0 {
+			rd = kv.Key.SeqNum
+		}
+	}
+	return rd
+}
+
+func (f *FileMetaData) rangeDeleteOverlaps(lower, upper []byte) bool {
+	for _, kv := range f.rangeDeletes {
+		if len(kv.Value) == 0 || bytes.Compare(kv.Key.UserKey, kv.Value) >= 0 {
+			continue
+		}
+		if lower != nil && bytes.Compare(kv.Value, lower) <= 0 {
+			continue
+		}
+		if upper != nil && bytes.Compare(kv.Key.UserKey, upper) >= 0 {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 type BlockHandle struct {
@@ -194,10 +236,7 @@ func (w *SSTableWriter) flushBlock() error {
 		return nil
 	}
 
-	rawBlock := w.curBlock.Finish()
-	if len(rawBlock) >= 4 {
-		rawBlock = rawBlock[:len(rawBlock)-4]
-	}
+	rawBlock := w.curBlock.finishRaw()
 
 	blockData := rawBlock
 	compressionType := byte(kNoCompression)
@@ -445,7 +484,7 @@ func (r *SSTableReader) readRawBlockInto(data, destination []byte) ([]byte, erro
 		return decoded, nil
 	}
 	if compressionType == kLZ4Compression {
-		decoded, err := io.ReadAll(lz4.NewReader(bytes.NewReader(payload)))
+		decoded, err := decodeLZ4Block(payload)
 		if err != nil {
 			return nil, fmt.Errorf("lz4 decompress: %w", err)
 		}
@@ -462,16 +501,49 @@ func (r *SSTableReader) readRawBlockInto(data, destination []byte) ([]byte, erro
 	if compressionType != kGzipCompression {
 		return nil, fmt.Errorf("unknown compression type: %d", compressionType)
 	}
-	gr, err := gzip.NewReader(bytes.NewReader(payload))
+	decompressed, err := decodeGzipBlock(payload)
 	if err != nil {
 		return nil, fmt.Errorf("gzip decompress: %w", err)
 	}
-	decompressed, err := io.ReadAll(gr)
-	gr.Close()
-	if err != nil {
-		return nil, fmt.Errorf("gzip read: %w", err)
-	}
 	return decompressed, nil
+}
+
+var lz4BlockDecoders sync.Pool
+var gzipBlockDecoders sync.Pool
+
+func decodeLZ4Block(payload []byte) ([]byte, error) {
+	var lr *lz4.Reader
+	if cached := lz4BlockDecoders.Get(); cached != nil {
+		lr = cached.(*lz4.Reader)
+		lr.Reset(bytes.NewReader(payload))
+	} else {
+		lr = lz4.NewReader(bytes.NewReader(payload))
+	}
+	decoded, err := io.ReadAll(lr)
+	lr.Reset(nil)
+	lz4BlockDecoders.Put(lr)
+	return decoded, err
+}
+
+func decodeGzipBlock(payload []byte) ([]byte, error) {
+	var gr *gzip.Reader
+	var err error
+	if cached := gzipBlockDecoders.Get(); cached != nil {
+		gr = cached.(*gzip.Reader)
+		err = gr.Reset(bytes.NewReader(payload))
+	} else {
+		gr, err = gzip.NewReader(bytes.NewReader(payload))
+	}
+	if err != nil {
+		return nil, err
+	}
+	decoded, readErr := io.ReadAll(gr)
+	closeErr := gr.Close()
+	gzipBlockDecoders.Put(gr)
+	if readErr != nil {
+		return nil, readErr
+	}
+	return decoded, closeErr
 }
 
 func OpenSSTable(path string) (*SSTableReader, error) {
@@ -581,6 +653,7 @@ func (r *SSTableReader) GetAt(key []byte, snapshot uint64) ([]byte, bool, error)
 	}
 	return append([]byte{}, kv.Value...), true, nil
 }
+
 func (r *SSTableReader) NewIterator() *SSTableIterator {
 	return r.newIterator(true, true, false)
 }
@@ -686,6 +759,11 @@ func (it *SSTableIterator) Next() {
 	it.update()
 	for !it.valid && it.err == nil {
 		it.idxIter.Next()
+		if err := it.idxIter.Err(); err != nil {
+			it.err = err
+			it.clearBlock()
+			return
+		}
 		if !it.idxIter.Valid() {
 			it.clearBlock()
 			return
@@ -730,9 +808,10 @@ func (it *SSTableIterator) openBlock(position bool) {
 		it.reusableBlock.block = reader
 		it.reusableBlock.err = reader.err
 		it.reusableBlock.reuseKey = true
+		it.reusableBlock.dataBlock = true
 		it.blockIter = &it.reusableBlock
 	} else {
-		it.blockIter = &BlockIterator{block: reader, err: reader.err}
+		it.blockIter = &BlockIterator{block: reader, dataBlock: true, err: reader.err}
 	}
 	if position {
 		it.blockIter.Next()
@@ -747,6 +826,10 @@ func (it *SSTableIterator) Seek(key []byte) {
 	it.valid = false
 	it.clearBlock()
 	it.idxIter.Seek(key)
+	if err := it.idxIter.Err(); err != nil {
+		it.err = err
+		return
+	}
 	for it.idxIter.Valid() {
 		it.openBlock(false)
 		if it.err != nil {
@@ -768,6 +851,10 @@ func (it *SSTableIterator) Seek(key []byte) {
 		}
 		// Seek may exhaust a block; continue to the next indexed block.
 		it.idxIter.Next()
+		if err := it.idxIter.Err(); err != nil {
+			it.err = err
+			return
+		}
 	}
 }
 func (it *SSTableIterator) Key() InternalKey {
@@ -793,12 +880,17 @@ func (it *SSTableIterator) Prev() {
 	if it.valid {
 		it.blockIter.Prev()
 		it.update()
-		if it.valid {
+		if it.valid || it.err != nil {
 			return
 		}
 	}
-	// Seek past the end leaves idxIter invalid; Prev restores the final block.
+	// Seek past the end leaves idxIter invalid (afterEnd); Prev restores the final block.
 	it.idxIter.Prev()
+	if err := it.idxIter.Err(); err != nil {
+		it.err = err
+		it.valid = false
+		return
+	}
 	for it.idxIter.Valid() {
 		it.openBlock(false)
 		if it.err != nil {
@@ -807,11 +899,16 @@ func (it *SSTableIterator) Prev() {
 		if it.blockIter != nil {
 			it.blockIter.SeekToLast()
 			it.update()
-			if it.valid {
+			if it.valid || it.err != nil {
 				return
 			}
 		}
 		it.idxIter.Prev()
+		if err := it.idxIter.Err(); err != nil {
+			it.err = err
+			it.valid = false
+			return
+		}
 	}
 	it.valid = false
 }
@@ -837,6 +934,10 @@ func (it *SSTableIterator) SeekToLast() {
 	it.valid = false
 	it.clearBlock()
 	it.idxIter.SeekToLast()
+	if err := it.idxIter.Err(); err != nil {
+		it.err = err
+		return
+	}
 	for it.idxIter.Valid() {
 		it.openBlock(false)
 		if it.err != nil {
@@ -845,10 +946,14 @@ func (it *SSTableIterator) SeekToLast() {
 		if it.blockIter != nil {
 			it.blockIter.SeekToLast()
 			it.update()
-			if it.valid {
+			if it.valid || it.err != nil {
 				return
 			}
 		}
 		it.idxIter.Prev()
+		if err := it.idxIter.Err(); err != nil {
+			it.err = err
+			return
+		}
 	}
 }

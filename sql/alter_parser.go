@@ -82,12 +82,12 @@ func (p *Parser) parseAlter() (Statement, error) {
 			if err = p.alterWords("AS"); err != nil {
 				return nil, err
 			}
-			query, err := p.parseStatement()
+			if !p.showWord("SELECT") && !p.showWord("WITH") {
+				return nil, fmt.Errorf("ALTER VIEW requires a query")
+			}
+			query, err := p.parseSelect()
 			if err != nil {
 				return nil, err
-			}
-			if selectQuery(query) == nil {
-				return nil, fmt.Errorf("ALTER VIEW requires a query")
 			}
 			stmt.ViewSQL = formatCTEQuery(query)
 			stmt.Operation = "SET_VIEW"

@@ -10,6 +10,8 @@ import (
 func (s *Session) SetMySQLMode(enabled bool) error {
 	s.gate.Lock()
 	defer s.gate.Unlock()
+	_ = s.db.execution.RLockContextForReader(context.Background(), s.executionReader)
+	defer s.db.execution.RUnlockForReader(s.executionReader)
 	if s.closed || s.closing.Load() || s.db.closed.Load() {
 		return ErrSessionClosed
 	}

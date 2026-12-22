@@ -82,6 +82,10 @@ func (s *Session) PrepareContext(ctx context.Context, query string) (*Stmt, erro
 		return nil, err
 	}
 	defer s.gate.Unlock()
+	if err := s.db.execution.RLockContextForReader(ctx, s.executionReader); err != nil {
+		return nil, err
+	}
+	defer s.db.execution.RUnlockForReader(s.executionReader)
 	if s.closed || s.closing.Load() || s.db.closed.Load() {
 		return nil, ErrSessionClosed
 	}
@@ -135,6 +139,9 @@ func (s *Stmt) ExecWithOptions(options ExecOptions, args ...any) (*ExecResult, e
 }
 
 func (s *Stmt) ExecContextWithOptions(ctx context.Context, options ExecOptions, args ...any) (result *ExecResult, resultErr error) {
+	if s == nil {
+		return nil, errors.New("nil prepared statement")
+	}
 	if s.session != nil {
 		return s.session.execPrepared(ctx, s, options, s.bound, args)
 	}

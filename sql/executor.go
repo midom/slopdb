@@ -132,6 +132,8 @@ type Schema struct {
 	readBarrier           string // private session setting; not catalog state
 	lockHandler           func(LockRequest) error
 	lockGroupHandler      func([]LockRequest) error
+	lockCheckpoint        func() int
+	lockRestore           func(int)
 
 	indexCleanupPending bool // session hint; survives rollback and cleanup failures
 
@@ -145,6 +147,7 @@ type Schema struct {
 	selectValues         map[string]storage.PointValue
 	selectValueBytes     int
 	likePatterns         map[likePatternKey]likePattern
+	regexpPatterns       map[string]*regexp.Regexp
 	mysqlRegexpPrograms  map[string]*mysqlRegexpProgram
 	fulltextQueries      map[string]*fulltextQuery
 	fulltextBindings     map[*FuncCallExpr]fulltextBinding
@@ -215,6 +218,7 @@ type savepoint struct {
 	constraintModes map[string]bool
 	name            string
 	pos             int
+	lockMark        int
 	state           *schemaState
 	temporary       *temporaryCatalog
 	outer           bool
@@ -2291,7 +2295,11 @@ func (s *Schema) Savepoint(name string) error {
 			return err
 		}
 	}
-	s.savepoints = append(s.savepoints, savepoint{name: strings.ToLower(name), pos: len(s.txWrites), state: s.captureState(), temporary: s.transactionalTemporarySnapshot(), outer: outer, constraintModes: maps.Clone(s.foreignConstraintModes)})
+	sp := savepoint{name: strings.ToLower(name), pos: len(s.txWrites), state: s.captureState(), temporary: s.transactionalTemporarySnapshot(), outer: outer, constraintModes: maps.Clone(s.foreignConstraintModes)}
+	if s.lockCheckpoint != nil {
+		sp.lockMark = s.lockCheckpoint()
+	}
+	s.savepoints = append(s.savepoints, sp)
 	return nil
 }
 func (s *Schema) savepointIndex(name string) int {
@@ -2328,6 +2336,9 @@ func (s *Schema) RollbackTo(name string) error {
 	// Keep a fresh copy so repeated rollbacks do not mutate the saved state.
 	s.savepoints[idx].state = s.captureState()
 	s.savepoints[idx].temporary = s.transactionalTemporarySnapshot()
+	if s.lockRestore != nil {
+		s.lockRestore(sp.lockMark)
+	}
 	return nil
 }
 
@@ -7104,18 +7115,7 @@ func (s *Schema) evalBinary(e *BinaryExpr, row map[string]Value) (Value, error) 
 				return NewNullValue(), fmt.Errorf("IN subquery must return one column")
 			}
 			membership := s.membership(rs)
-			found := membership.values[string(s.appendEqualityKey(nil, lv))]
-			if s.expressionMySQL() || membership.pairwise || membershipNeedsPairwise(lv) {
-				found = false
-				for _, candidate := range rs.Rows {
-					v := candidate[rs.Columns[0].Name]
-					if !v.Null && s.valueCompare(lv, v) == 0 {
-						found = true
-						break
-					}
-				}
-			}
-			if !lv.Null && found {
+			if s.subqueryContains(rs, membership, lv) {
 				if e.Op == "NOT IN" {
 					return NewIntValue(0), nil
 				}
@@ -7131,7 +7131,7 @@ func (s *Schema) evalBinary(e *BinaryExpr, row map[string]Value) (Value, error) 
 		}
 
 		return NewNullValue(), nil
-	case "LIKE":
+	case "LIKE", "ILIKE":
 		lv, err := s.evalExpr(e.Left, row)
 		if err != nil {
 			return NewNullValue(), err
@@ -7143,11 +7143,11 @@ func (s *Schema) evalBinary(e *BinaryExpr, row map[string]Value) (Value, error) 
 		if lv.Null || rv.Null {
 			return NewNullValue(), nil
 		}
-		if s.matchLikeValues(lv, rv, e.Escape) {
+		if s.matchLikeValuesForceInsensitive(lv, rv, e.Escape, e.Op == "ILIKE") {
 			return NewIntValue(1), nil
 		}
 		return NewIntValue(0), nil
-	case "NOT LIKE":
+	case "NOT LIKE", "NOT ILIKE":
 		lv, err := s.evalExpr(e.Left, row)
 		if err != nil {
 			return NewNullValue(), err
@@ -7159,7 +7159,7 @@ func (s *Schema) evalBinary(e *BinaryExpr, row map[string]Value) (Value, error) 
 		if lv.Null || rv.Null {
 			return NewNullValue(), nil
 		}
-		if s.matchLikeValues(lv, rv, e.Escape) {
+		if s.matchLikeValuesForceInsensitive(lv, rv, e.Escape, e.Op == "NOT ILIKE") {
 			return NewIntValue(0), nil
 		}
 		return NewIntValue(1), nil
@@ -7176,10 +7176,21 @@ func (s *Schema) evalBinary(e *BinaryExpr, row map[string]Value) (Value, error) 
 		if strings.Contains(e.Op, "GLOB") {
 			matched = globMatch(left.String(), right.String())
 		} else {
-			matched, err = regexp.MatchString(right.String(), left.String())
-			if err != nil {
-				return NewNullValue(), err
+			pattern := right.String()
+			re := s.regexpPatterns[pattern]
+			if re == nil {
+				re, err = regexp.Compile(pattern)
+				if err != nil {
+					return NewNullValue(), err
+				}
+				if len(s.regexpPatterns) < 1024 {
+					if s.regexpPatterns == nil {
+						s.regexpPatterns = make(map[string]*regexp.Regexp)
+					}
+					s.regexpPatterns[pattern] = re
+				}
 			}
+			matched = re.MatchString(left.String())
 		}
 		if strings.HasPrefix(e.Op, "NOT ") {
 			matched = !matched
@@ -7576,6 +7587,9 @@ func (s *Schema) appendValueIdentity(buf []byte, v Value) []byte {
 }
 
 func appendValueIdentity(buf []byte, v Value) []byte {
+	if v.Null {
+		return appendValue(buf, v)
+	}
 	if v.Type == ColJSON {
 		v.Text = string(jsonSortKey(v.Text))
 	}
@@ -7611,7 +7625,10 @@ func appendValueIdentity(buf []byte, v Value) []byte {
 			}
 		}
 	}
-	if !v.Null && v.Type == ColReal && v.Real == math.Trunc(v.Real) {
+	if v.Type == ColReal && math.IsNaN(v.Real) {
+		v = NewRealValue(math.NaN())
+	}
+	if v.Type == ColReal && v.Real == math.Trunc(v.Real) {
 		if v.Real >= math.MinInt64 && v.Real < 9223372036854775808.0 {
 			v = NewIntValue(int64(v.Real))
 		} else if v.Real >= 9223372036854775808.0 && v.Real < 18446744073709551616.0 {

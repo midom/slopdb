@@ -51,6 +51,12 @@ func normalizeArgument(value any, depth int) (any, error) {
 	}
 	v := reflect.ValueOf(value)
 	if v.IsValid() {
+		if v.Kind() == reflect.Ptr {
+			if v.IsNil() {
+				return nil, nil
+			}
+			return normalizeArgument(v.Elem().Interface(), depth+1)
+		}
 		switch v.Kind() {
 		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 			return v.Uint(), nil

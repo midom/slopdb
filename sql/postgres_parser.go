@@ -211,6 +211,7 @@ func (t *Tokenizer) scanPostgresEscapeString() Token {
 					n = n*8 + int(t.input[t.pos]-'0')
 					t.pos++
 				}
+				// PostgreSQL stores octal escapes as a byte before validating UTF-8.
 				out.WriteByte(byte(n))
 			} else {
 				out.WriteByte(c)

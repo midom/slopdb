@@ -13,11 +13,19 @@ import (
 )
 
 const (
-	protocolVersion uint32 = 196608
-	sslRequest      uint32 = 80877103
-	gssRequest      uint32 = 80877104
-	cancelRequest   uint32 = 80877102
+	protocolVersion       uint32 = 196608
+	sslRequest            uint32 = 80877103
+	gssRequest            uint32 = 80877104
+	cancelRequest         uint32 = 80877102
+	maxPreAuthPacketBytes        = 64 << 10
 )
+
+func (c *client) preAuthPacketLimit() int {
+	if c.server.config.MaxPacketBytes < maxPreAuthPacketBytes {
+		return c.server.config.MaxPacketBytes
+	}
+	return maxPreAuthPacketBytes
+}
 
 var errCancelConnection = errors.New("cancel request completed")
 
@@ -28,8 +36,9 @@ func (c *client) startup() error {
 	defer c.conn.SetDeadline(time.Time{})
 	secure, seenSSL, seenGSS := false, false, false
 	var parameters map[string]string
+	preAuthLimit := c.preAuthPacketLimit()
 	for {
-		body, err := readBody(c.conn, c.server.config.MaxPacketBytes)
+		body, err := readBody(c.conn, preAuthLimit)
 		if err != nil {
 			return err
 		}
@@ -194,7 +203,7 @@ func (c *client) authMessage() (byte, []byte, error) {
 	if _, err := io.ReadFull(c.conn, kind[:]); err != nil {
 		return 0, nil, err
 	}
-	body, err := readBody(c.conn, c.server.config.MaxPacketBytes)
+	body, err := readBody(c.conn, c.preAuthPacketLimit())
 	return kind[0], body, err
 }
 func (c *client) welcome() error {
