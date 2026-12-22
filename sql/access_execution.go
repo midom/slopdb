@@ -17,12 +17,23 @@ var errAccessStop = errors.New("physical reader stopped")
 // Access paths never change comparison semantics: only exactly typed bounds
 // become physical seeks, and callers still evaluate the complete predicate.
 type accessPath struct {
-	info      *TableInfo
-	index     *IndexInfo
-	points    [][]byte
-	intervals []coveringInterval
-	score     int
-	complete  bool
+	info           *TableInfo
+	index          *IndexInfo
+	points         [][]byte
+	intervals      []coveringInterval
+	score          int
+	complete       bool
+	uniqueEquality bool
+}
+
+// These values compare in the key's own equality domain. Expression-level
+// collation, coercion and literal annotations can change that comparison.
+func plainKeyEqualityValue(v Value) bool {
+	return !v.Null && !v.Binary && v.Collation == "" && !v.EnumValue && !v.HexLiteral && v.NumericText == ""
+}
+
+func accessKeyUnique(idx *IndexInfo) bool {
+	return idx == nil || idx.IsUnique && !idx.Fulltext && !idx.hasPrefixes()
 }
 
 func booleanAnd(a, b Expression) Expression {
@@ -163,6 +174,7 @@ func buildAccessPath(info *TableInfo, idx *IndexInfo, constraints map[string]*tu
 	p := &accessPath{info: info, index: idx}
 	starts := [][]byte{prefix}
 	pos := 0
+	equalityOnly := true
 	for pos < len(columns) {
 		c := constraints[columns[pos]]
 		if c == nil {
@@ -171,8 +183,10 @@ func buildAccessPath(info *TableInfo, idx *IndexInfo, constraints map[string]*tu
 		var values []Value
 		if c.equal != nil {
 			values = []Value{*c.equal}
+			equalityOnly = equalityOnly && plainKeyEqualityValue(*c.equal)
 		} else if c.listTerm != nil {
 			values = c.list
+			equalityOnly = false
 		} else {
 			break
 		}
@@ -189,12 +203,13 @@ func buildAccessPath(info *TableInfo, idx *IndexInfo, constraints map[string]*tu
 		pos++
 		p.score += 16
 	}
-	if pos == len(columns) && idx == nil {
+	p.complete = pos == len(columns)
+	p.uniqueEquality = p.complete && equalityOnly && accessKeyUnique(idx)
+	if p.complete && idx == nil {
 		p.points = starts
 		p.score += 64
 		return p
 	}
-	p.complete = pos == len(columns)
 	bounded := pos > 0
 	for _, start := range starts {
 		low, high := start, prefixSuccessor(start)
@@ -227,6 +242,7 @@ func (s *Schema) accessPaths(where Expression, info *TableInfo) []*accessPath {
 	for _, branch := range branches {
 		constraints := s.accessConstraints(branch, info)
 		best := buildAccessPath(info, nil, constraints)
+		uniqueEquality := best != nil && best.uniqueEquality
 		bestCost := math.Inf(1)
 		if best != nil {
 			if rows, known := s.accessEstimate(info, nil, constraints); known {
@@ -247,6 +263,7 @@ func (s *Schema) accessPaths(where Expression, info *TableInfo) []*accessPath {
 			}
 			cost := math.Inf(1)
 			if p != nil {
+				uniqueEquality = uniqueEquality || p.uniqueEquality
 				if rows, known := s.accessEstimate(info, idx, constraints); known {
 					cost = accessCost(rows, true, false)
 				}
@@ -262,6 +279,9 @@ func (s *Schema) accessPaths(where Expression, info *TableInfo) []*accessPath {
 		if best == nil {
 			return nil
 		}
+		// A fully bound unique key limits the filtered result even when
+		// the cost model chooses another index to read its candidates.
+		best.uniqueEquality = uniqueEquality
 		paths = append(paths, best)
 	}
 	return paths

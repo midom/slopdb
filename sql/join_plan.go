@@ -10,6 +10,7 @@ import (
 type joinRelation struct {
 	table, alias    string
 	info            *TableInfo
+	uniqueKeys      [][]string
 	needed          map[string]bool
 	filter          Expression
 	paths           []*accessPath
@@ -37,6 +38,8 @@ type joinPlan struct {
 	firstOwner map[string]int
 	order      []int
 	fixed      bool
+	mysql      bool
+	collated   bool
 	where      Expression
 	keyDomains map[string]float64
 }
@@ -70,12 +73,27 @@ func (s *Schema) expressionDependencies(expr Expression) ([]string, bool) {
 	return names, safe
 }
 
-// Project necessary conditions through AND/OR. A condition belonging to a
-// different relation becomes TRUE; this preserves NULL/three-valued semantics
-// because the original predicate is always evaluated after its inputs exist.
 func (s *Schema) relationPredicate(expr Expression, owner int, owners map[string]int) Expression {
+	return projectJoinPredicate(expr, func(expr Expression) bool {
+		names, safe := s.expressionDependencies(expr)
+		if !safe || len(names) == 0 {
+			return false
+		}
+		for _, name := range names {
+			if i, ok := owners[name]; !ok || i != owner {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// Project a necessary condition. An unusable leaf becomes TRUE, so an OR
+// needs a condition on both sides. The original predicate remains in place
+// wherever projection could have dropped terms.
+func projectJoinPredicate(expr Expression, keep func(Expression) bool) Expression {
 	if b, ok := expr.(*BinaryExpr); ok && (b.Op == "AND" || b.Op == "OR") {
-		a, c := s.relationPredicate(b.Left, owner, owners), s.relationPredicate(b.Right, owner, owners)
+		a, c := projectJoinPredicate(b.Left, keep), projectJoinPredicate(b.Right, keep)
 		if b.Op == "AND" {
 			return booleanAnd(a, c)
 		}
@@ -84,16 +102,76 @@ func (s *Schema) relationPredicate(expr Expression, owner int, owners map[string
 		}
 		return &BinaryExpr{Op: "OR", Left: a, Right: c}
 	}
-	names, safe := s.expressionDependencies(expr)
-	if !safe || len(names) == 0 {
-		return nil
+	if keep(expr) {
+		return expr
 	}
-	for _, name := range names {
-		if i, ok := owners[name]; !ok || i != owner {
-			return nil
+	return nil
+}
+
+// Moving a WHERE test ahead of an outer join can skip ON errors or change
+// which WHERE terms short-circuit. Restrict the optimization to conditions
+// whose operands and operators can be evaluated without SQL errors.
+func safeOuterJoinCondition(expr Expression, owners map[string]int) bool {
+	switch e := expr.(type) {
+	case nil, *LiteralExpr:
+		return true
+	case *ColumnRefExpr:
+		owner, ok := owners[e.Name]
+		return ok && owner >= 0
+	case *UnaryExpr:
+		if e.Op == "NOT" {
+			return safeOuterJoinCondition(e.Right, owners)
+		}
+		_, ok := joinLookupLiteral(e)
+		return ok
+	case *BinaryExpr:
+		switch e.Op {
+		case "AND", "OR", "=", "<>", "<", "<=", ">", ">=", "IS", "IS NOT":
+			return safeOuterJoinCondition(e.Left, owners) && safeOuterJoinCondition(e.Right, owners)
 		}
 	}
-	return expr
+	return false
+}
+
+func joinLookupLiteral(expr Expression) (*LiteralExpr, bool) {
+	if literal, ok := expr.(*LiteralExpr); ok {
+		return literal, true
+	}
+	if unary, ok := expr.(*UnaryExpr); ok && (unary.Op == "+" || unary.Op == "-") {
+		if literal, ok := unary.Right.(*LiteralExpr); ok && plainKeyEqualityValue(literal.Value) &&
+			(literal.Value.Type == ColInteger || literal.Value.Type == ColReal) {
+			return tupleLiteral(unary)
+		}
+	}
+	return nil, false
+}
+
+func (p *joinPlan) preservedKeyPredicate() Expression {
+	return projectJoinPredicate(p.where, func(expr Expression) bool {
+		b, ok := expr.(*BinaryExpr)
+		if !ok || b.Op != "=" {
+			return false
+		}
+		column, colOK := b.Left.(*ColumnRefExpr)
+		literal, litOK := joinLookupLiteral(b.Right)
+		if !colOK || !litOK {
+			column, colOK = b.Right.(*ColumnRefExpr)
+			literal, litOK = joinLookupLiteral(b.Left)
+		}
+		if !colOK || !litOK || !plainKeyEqualityValue(literal.Value) {
+			return false
+		}
+		if owner, exists := p.owners[column.Name]; !exists || owner != 0 {
+			return false
+		}
+		name := coveringColumn(column.Name, p.relations[0].table, p.relations[0].alias)
+		for _, definition := range p.relations[0].info.Columns {
+			if definition.Name == name {
+				return definition.ColType == literal.Value.Type
+			}
+		}
+		return false
+	})
 }
 
 func bareRelationPredicate(expr Expression, owner int, owners map[string]int) Expression {
@@ -120,7 +198,7 @@ func (s *Schema) makeJoinPlan(stmt *SelectStmt) *joinPlan {
 	if len(stmt.Joins) == 0 || len(stmt.Joins) > 62 || stmt.FromExpr != nil || stmt.Lock != nil || stmt.trackRows || stmt.Virtual != nil {
 		return nil
 	}
-	p := &joinPlan{owners: make(map[string]int), firstOwner: make(map[string]int)}
+	p := &joinPlan{owners: make(map[string]int), firstOwner: make(map[string]int), mysql: s.expressionMySQL(), collated: s.nonbinaryDefaultCollation()}
 	add := func(table, alias string) bool {
 		info := s.tables[table]
 		if info == nil {
@@ -136,6 +214,11 @@ func (s *Schema) makeJoinPlan(stmt *SelectStmt) *joinPlan {
 		}
 		i := len(p.relations)
 		r := &joinRelation{table: table, alias: alias, info: info, needed: make(map[string]bool)}
+		for _, idx := range s.tableIndexes(table) {
+			if accessKeyUnique(idx) && !s.isClusteredIndex(idx) {
+				r.uniqueKeys = append(r.uniqueKeys, idx.columnNames())
+			}
+		}
 		r.distribution = s.distributions[table]
 		count, analyzed := s.stats[table]
 		r.total = float64(count)
@@ -242,29 +325,46 @@ func (s *Schema) makeJoinPlan(stmt *SelectStmt) *joinPlan {
 		}
 	}
 	needed := joinRequiredNames(stmt)
+	var preservedFilter Expression
+	if p.fixed && p.where != nil && safeOuterJoinCondition(p.where, p.owners) {
+		safe := true
+		for _, join := range stmt.Joins {
+			safe = safe && safeOuterJoinCondition(join.On, p.owners)
+		}
+		if safe {
+			preservedFilter = p.preservedKeyPredicate()
+		}
+	}
 	for i, r := range p.relations {
 		for _, c := range r.info.Columns {
 			if needed == nil || needed[c.Name] || needed[r.alias+"."+c.Name] {
 				r.needed[c.Name] = true
 			}
 		}
-		r.filter = s.relationPredicate(all, i, p.owners)
-		if p.fixed {
-			r.filter = nil
-			if i > 0 {
-				r.filter = s.relationPredicate(stmt.Joins[i-1].On, i, p.owners)
-			}
+		switch {
+		case !p.fixed:
+			r.filter = s.relationPredicate(all, i, p.owners)
+		case i == 0:
+			r.filter = preservedFilter
+		default:
+			r.filter = s.relationPredicate(stmt.Joins[i-1].On, i, p.owners)
 		}
 		bare := bareRelationPredicate(r.filter, i, p.owners)
+		r.paths = s.accessPaths(bare, r.info)
+		if p.fixed && i == 0 && r.paths == nil {
+			r.filter = nil
+		}
 		refs, _ := s.expressionDependencies(r.filter)
 		for _, name := range refs {
 			if strings.Contains(name, ".") {
 				r.qualifiedFilter = true
 			}
 		}
-		r.paths = s.accessPaths(bare, r.info)
 		if r.filter != nil {
 			r.count *= s.predicateSelectivity(r.table, bare)
+			if r.uniqueLookup() {
+				r.count = math.Min(r.count, 1)
+			}
 		}
 	}
 	for _, relation := range p.relations {
@@ -274,6 +374,10 @@ func (s *Schema) makeJoinPlan(stmt *SelectStmt) *joinPlan {
 	}
 	p.chooseOrder()
 	return p
+}
+
+func (r *joinRelation) uniqueLookup() bool {
+	return len(r.paths) == 1 && r.paths[0].uniqueEquality
 }
 
 func (p *joinPlan) pairs(i int, mask uint64) []joinKeyPair {
@@ -365,11 +469,7 @@ func (p *joinPlan) fanout(i int, mask uint64) (factor float64) {
 	for _, pair := range pairs {
 		keys[pair.right] = true
 	}
-	unique := len(r.info.PKColumns) > 0
-	for _, name := range r.info.PKColumns {
-		unique = unique && keys[name]
-	}
-	if unique {
+	if r.uniqueKeyBound(keys) && p.probePairsCompatible(i, pairs) {
 		return math.Min(1, r.count/r.total)
 	}
 	selectivity := 1.0
@@ -390,6 +490,27 @@ func (p *joinPlan) fanout(i int, mask uint64) (factor float64) {
 		}
 	}
 	return math.Max(0.001, r.count*selectivity)
+}
+
+func (r *joinRelation) uniqueKeyBound(bound map[string]bool) bool {
+	if joinKeyBound(r.info.PKColumns, bound) {
+		return true
+	}
+	for _, columns := range r.uniqueKeys {
+		if joinKeyBound(columns, bound) {
+			return true
+		}
+	}
+	return false
+}
+
+func joinKeyBound(columns []string, bound map[string]bool) bool {
+	for _, column := range columns {
+		if !bound[column] {
+			return false
+		}
+	}
+	return len(columns) != 0
 }
 
 func (p *joinPlan) chooseGreedyOrder() {
@@ -481,7 +602,7 @@ func (s *Schema) joinReader(r *joinRelation, pairs []joinKeyPair) *joinReader {
 				}
 				rows *= (1 - c.NullFraction) / math.Max(1, c.DistinctEstimate)
 			}
-			if idx == nil && n == len(columns) {
+			if n == len(columns) && accessKeyUnique(idx) {
 				rows = math.Min(rows, 1)
 			}
 			if known {
@@ -506,10 +627,14 @@ func (s *Schema) joinReader(r *joinRelation, pairs []joinKeyPair) *joinReader {
 
 func (s *Schema) joinPlanReader(p *joinPlan, relation int, mask uint64) *joinReader {
 	pairs := p.pairs(relation, mask)
-	if p.pairsHaveExplicitCollation(relation, pairs) || s.expressionMySQL() && !p.mysqlJoinHashCompatible(relation, pairs) {
+	if !p.probePairsCompatible(relation, pairs) {
 		pairs = nil
 	}
 	return s.joinReader(p.relations[relation], pairs)
+}
+
+func (p *joinPlan) probePairsCompatible(relation int, pairs []joinKeyPair) bool {
+	return !p.collated && !p.pairsHaveExplicitCollation(relation, pairs) && (!p.mysql || p.mysqlJoinHashCompatible(relation, pairs))
 }
 
 func joinTypedValue(v Value, typ ColumnType) (Value, bool) {
@@ -619,9 +744,9 @@ func (s *Schema) readerRows(reader *joinReader, left map[string]Value) ([]map[st
 func (s *Schema) walkJoinPlan(p *joinPlan, visit func(map[string]Value) error) error {
 	// Exact local cardinalities guide ordering. Read selective indexed inputs
 	// and small filtered dimensions once; unfiltered fact tables stay unopened.
-	for _, r := range p.relations {
-		load := r.filter != nil && r.total <= 10000
-		if r.filter != nil && r.paths != nil && r.total > 10000 {
+	for i, r := range p.relations {
+		load := r.filter != nil && (r.total <= 10000 || r.uniqueLookup())
+		if !load && r.filter != nil && r.paths != nil {
 			n, err := s.countAccessPaths(r.paths, 65536)
 			if err != nil {
 				return err
@@ -632,6 +757,9 @@ func (s *Schema) walkJoinPlan(p *joinPlan, visit func(map[string]Value) error) e
 		if load && r.count*256 <= float64(s.memoryBudget()/4) {
 			if err := s.loadJoinRelation(r); err != nil {
 				return err
+			}
+			if p.fixed && i == 0 && r.count == 0 {
+				return s.checkInterrupt()
 			}
 		}
 	}
