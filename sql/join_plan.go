@@ -561,6 +561,7 @@ type joinReader struct {
 	pairs      []joinKeyPair
 	index      *IndexInfo
 	columns    []string
+	unique     bool
 	buckets    map[string][]map[string]Value
 	cache      map[string][]map[string]Value
 	cacheRows  int
@@ -590,6 +591,7 @@ func (s *Schema) joinReader(r *joinRelation, pairs []joinKeyPair) *joinReader {
 		if n == len(columns) && idx == nil {
 			score += 64
 		}
+		unique := n == len(columns) && accessKeyUnique(idx)
 		cost := math.Inf(1)
 		if n > 0 && r.distribution != nil {
 			rows := r.total
@@ -602,7 +604,7 @@ func (s *Schema) joinReader(r *joinRelation, pairs []joinKeyPair) *joinReader {
 				}
 				rows *= (1 - c.NullFraction) / math.Max(1, c.DistinctEstimate)
 			}
-			if n == len(columns) && accessKeyUnique(idx) {
+			if unique {
 				rows = math.Min(rows, 1)
 			}
 			if known {
@@ -614,6 +616,7 @@ func (s *Schema) joinReader(r *joinRelation, pairs []joinKeyPair) *joinReader {
 			bestCost = cost
 			reader.index = idx
 			reader.columns = columns[:n]
+			reader.unique = unique
 		}
 	}
 	consider(nil, r.info.PKColumns)
@@ -1021,10 +1024,22 @@ func (p *joinPlan) description() string {
 
 func (p *joinPlan) preferHashJoin(i int, mask uint64, left float64, reader *joinReader) bool {
 	r := p.relations[i]
-	if r.distribution == nil || len(reader.columns) == 0 {
+	if len(reader.columns) == 0 {
 		return r.total > 256 && left > r.total/16
 	}
-	probeCost := left * (4 + 3*p.fanout(i, mask))
+	if r.distribution == nil {
+		// Without fanout statistics, favor probes until the outer side
+		// reaches a material fraction of the right table. A complete unique
+		// key can tolerate more probes than a prefix or nonunique index.
+		fraction := 0.25
+		if reader.unique {
+			fraction = 0.5
+		}
+		return r.total > 256 && left > r.total*fraction
+	}
+	// Repeated seeks reuse upper index blocks. Keep the per-match cost so
+	// high fanout can still justify building a hash table.
+	probeCost := left * (2 + 3*p.fanout(i, mask))
 	hashCost := r.total + r.count + left
 	return probeCost > hashCost
 }
