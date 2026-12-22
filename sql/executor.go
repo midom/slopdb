@@ -1469,11 +1469,42 @@ func (s *Schema) Explain(stmt *ExplainStmt) (*ResultSet, error) {
 				addRow("JoinAccess", 0, 0, 0, "PRIMARY", "", natural.page.alias+": probe the joined row by clustered key")
 			}
 		} else if join != nil {
-			addRow("JoinPlan", 0, 0, 0, join.description(), "", "estimated order; selective input counts refine execution")
+			clustered := s.planOrderedLeftJoin(inner, join)
+			ordered = clustered != nil
+			if clustered != nil {
+				addRow("JoinPlan", 0, 0, 0, join.relations[0].alias, "", "clustered order with unique LEFT JOIN keys")
+			} else {
+				addRow("JoinPlan", 0, 0, 0, join.description(), "", "estimated order; selective input counts refine execution")
+			}
 			var mask uint64
 			for _, i := range join.order {
 				r := join.relations[i]
-				reader := s.joinPlanReader(join, i, mask)
+				if clustered != nil && i == 0 {
+					seek := "SeekGE"
+					if clustered.reverse {
+						seek = "SeekLT"
+					}
+					if len(r.paths) == 1 && len(r.paths[0].points) == 1 {
+						seek = "PointLookup"
+					}
+					addRow(seek, 0, 0, 0, "PRIMARY", "", r.alias+": ordered clustered input for LEFT JOIN")
+					mask |= 1 << i
+					continue
+				}
+				var reader *joinReader
+				comment := r.alias + ": index probes or hash input chosen by cardinality"
+				if clustered != nil {
+					input := clustered.inputs[i-1]
+					if input.hash {
+						addRow("JoinAccess", 0, 0, 0, "HASH", "", r.alias+": hash input for ordered LEFT JOIN")
+						mask |= 1 << i
+						continue
+					}
+					reader = input.reader
+					comment = r.alias + ": unique index probe"
+				} else {
+					reader = s.joinPlanReader(join, i, mask)
+				}
 				access := "SCAN"
 				if len(reader.columns) > 0 {
 					access = "PRIMARY"
@@ -1486,7 +1517,7 @@ func (s *Schema) Explain(stmt *ExplainStmt) (*ResultSet, error) {
 						access = r.paths[0].index.Name
 					}
 				}
-				addRow("JoinAccess", 0, 0, 0, access, "", r.alias+": index probes or hash input chosen by cardinality")
+				addRow("JoinAccess", 0, 0, 0, access, "", comment)
 				mask |= 1 << i
 			}
 		} else if ft := s.fulltextPlanIndex(inner.Where, info); ft != nil && !point {
@@ -4835,6 +4866,7 @@ func (s *Schema) selectInto(stmt *SelectStmt, dst *ResultSet) (result *ResultSet
 	trackKeys := stmt.Lock != nil || stmt.trackRows
 	needQualified := needsQualifiedRows(stmt)
 	orderedIndex := false
+	orderedJoin := false
 	coveringProjection := false
 	conditionSatisfied := false
 	expressionsReady := false
@@ -4962,6 +4994,9 @@ func (s *Schema) selectInto(stmt *SelectStmt, dst *ResultSet) (result *ResultSet
 	if streamedGroups || streamedRead {
 		// Group output continues through the common DISTINCT/ORDER/LIMIT path.
 	} else if plan := s.makeJoinPlanIfNoWindows(stmt); plan != nil {
+		plan.clusteredOrder = s.planOrderedLeftJoin(stmt, plan)
+		orderedJoin = plan.clusteredOrder != nil
+		orderedIndex = orderedJoin
 		expressionsReady = !stmt.SelectAll && !hasAggregates(stmt) && len(stmt.GroupBy) == 0 && stmt.Having == nil
 		for _, c := range stmt.Columns {
 			if c.Star {
@@ -5321,7 +5356,7 @@ func (s *Schema) selectInto(stmt *SelectStmt, dst *ResultSet) (result *ResultSet
 			return nil, err
 		}
 	}
-	if stmt.Offset > 0 {
+	if stmt.Offset > 0 && !orderedJoin {
 		if stmt.Offset >= int64(len(rows)) {
 			rows = nil
 			rowKeys = nil

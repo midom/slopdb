@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -31,17 +32,18 @@ type joinPredicate struct {
 	stage int
 }
 type joinPlan struct {
-	relations  []*joinRelation
-	edges      []joinEdge
-	predicates []joinPredicate
-	owners     map[string]int
-	firstOwner map[string]int
-	order      []int
-	fixed      bool
-	mysql      bool
-	collated   bool
-	where      Expression
-	keyDomains map[string]float64
+	relations      []*joinRelation
+	edges          []joinEdge
+	predicates     []joinPredicate
+	owners         map[string]int
+	firstOwner     map[string]int
+	order          []int
+	fixed          bool
+	mysql          bool
+	collated       bool
+	where          Expression
+	keyDomains     map[string]float64
+	clusteredOrder *orderedLeftJoin
 }
 
 func (s *Schema) expressionDependencies(expr Expression) ([]string, bool) {
@@ -572,6 +574,10 @@ func (s *Schema) joinReader(r *joinRelation, pairs []joinKeyPair) *joinReader {
 	if s.nonbinaryDefaultCollation() || relationJoinKeysHaveExplicitCollation(r.info, pairs) {
 		pairs = nil
 	}
+	return s.indexedJoinReader(r, pairs, false)
+}
+
+func (s *Schema) indexedJoinReader(r *joinRelation, pairs []joinKeyPair, requireUnique bool) *joinReader {
 	reader := &joinReader{relation: r, pairs: pairs, cache: make(map[string][]map[string]Value)}
 	bound := make(map[string]bool)
 	for _, pair := range pairs {
@@ -592,6 +598,9 @@ func (s *Schema) joinReader(r *joinRelation, pairs []joinKeyPair) *joinReader {
 			score += 64
 		}
 		unique := n == len(columns) && accessKeyUnique(idx)
+		if requireUnique && !unique {
+			return
+		}
 		cost := math.Inf(1)
 		if n > 0 && r.distribution != nil {
 			rows := r.total
@@ -745,6 +754,21 @@ func (s *Schema) readerRows(reader *joinReader, left map[string]Value) ([]map[st
 // Reuse one joined row while walking index probes/hash buckets. Only final
 // result rows or group accumulators are retained, rather than every join stage.
 func (s *Schema) walkJoinPlan(p *joinPlan, visit func(map[string]Value) error) error {
+	ordered := p.clusteredOrder
+	if ordered == nil {
+		if err := s.refineJoinOrder(p); err != nil {
+			return err
+		}
+		if p.fixed && p.relations[0].loaded && p.relations[0].count == 0 {
+			return s.checkInterrupt()
+		}
+	} else if ordered.limit == 0 {
+		return s.checkInterrupt()
+	}
+	return s.walkJoinInputs(p, visit)
+}
+
+func (s *Schema) refineJoinOrder(p *joinPlan) error {
 	// Exact local cardinalities guide ordering. Read selective indexed inputs
 	// and small filtered dimensions once; unfiltered fact tables stay unopened.
 	for i, r := range p.relations {
@@ -762,11 +786,16 @@ func (s *Schema) walkJoinPlan(p *joinPlan, visit func(map[string]Value) error) e
 				return err
 			}
 			if p.fixed && i == 0 && r.count == 0 {
-				return s.checkInterrupt()
+				return nil
 			}
 		}
 	}
 	p.chooseOrder()
+	return nil
+}
+
+func (s *Schema) walkJoinInputs(p *joinPlan, visit func(map[string]Value) error) error {
+	ordered := p.clusteredOrder
 	row := make(map[string]Value)
 	readers := make([]*joinReader, len(p.order))
 	qualifiedNames := make([]map[string]string, len(p.order))
@@ -781,7 +810,14 @@ func (s *Schema) walkJoinPlan(p *joinPlan, visit func(map[string]Value) error) e
 	var mask uint64
 	estimatedLeft := 1.0
 	for depth, i := range p.order {
-		readers[depth] = s.joinPlanReader(p, i, mask)
+		var hash bool
+		if ordered != nil && depth > 0 {
+			input := ordered.inputs[depth-1]
+			readers[depth], hash = input.reader, input.hash
+		} else {
+			readers[depth] = s.joinPlanReader(p, i, mask)
+			hash = depth > 0 && p.preferHashJoin(i, mask, estimatedLeft, readers[depth])
+		}
 		r := p.relations[i]
 		names := make(map[string]string, len(r.needed))
 		for name := range r.needed {
@@ -792,7 +828,6 @@ func (s *Schema) walkJoinPlan(p *joinPlan, visit func(map[string]Value) error) e
 			}
 		}
 		qualifiedNames[depth] = names
-		hash := p.preferHashJoin(i, mask, estimatedLeft, readers[depth])
 		if depth > 0 && len(readers[depth].pairs) > 0 && hash {
 			// The cost decision must survive the memory guard. Build directly
 			// from access paths rather than first retaining the entire relation;
@@ -801,10 +836,12 @@ func (s *Schema) walkJoinPlan(p *joinPlan, visit func(map[string]Value) error) e
 				return err
 			}
 		}
-		if depth == 0 {
-			estimatedLeft = r.count
-		} else {
-			estimatedLeft *= p.fanout(i, mask)
+		if ordered == nil {
+			if depth == 0 {
+				estimatedLeft = r.count
+			} else {
+				estimatedLeft *= p.fanout(i, mask)
+			}
 		}
 		previous := mask
 		mask |= 1 << i
@@ -831,6 +868,7 @@ func (s *Schema) walkJoinPlan(p *joinPlan, visit func(map[string]Value) error) e
 	vectors := s.compileJoinPredicateSlots(p, predicates)
 	defer vectors.close()
 	var walk func(int) error
+	var skipped, emitted int64
 	var joinProfiles []int
 	if s.profile != nil {
 		parent := s.profile.parent()
@@ -860,7 +898,20 @@ func (s *Schema) walkJoinPlan(p *joinPlan, visit func(map[string]Value) error) e
 					return nil
 				}
 			}
-			return visit(row)
+			if ordered != nil && skipped < ordered.offset {
+				skipped++
+				return nil
+			}
+			if err := visit(row); err != nil {
+				return err
+			}
+			if ordered != nil && ordered.limit >= 0 {
+				emitted++
+				if emitted == ordered.limit {
+					return errAccessStop
+				}
+			}
+			return nil
 		}
 		i := p.order[depth]
 		var profile *OperatorProfile
@@ -953,7 +1004,12 @@ func (s *Schema) walkJoinPlan(p *joinPlan, visit func(map[string]Value) error) e
 		if streamInput {
 			// The first input is traversed once, so retaining one map per fact
 			// row only wastes memory. Nested probes finish before scratch moves.
-			if err := s.walkJoinRelation(r, acceptCandidate); err != nil {
+			if ordered != nil {
+				err = s.walkOrderedJoinInput(r, ordered, acceptCandidate)
+			} else {
+				err = s.walkJoinRelation(r, acceptCandidate)
+			}
+			if err != nil {
 				return err
 			}
 		} else if reader.disk != nil {
@@ -1001,7 +1057,11 @@ func (s *Schema) walkJoinPlan(p *joinPlan, visit func(map[string]Value) error) e
 		}
 		return nil
 	}
-	return walk(0)
+	err := walk(0)
+	if ordered != nil && errors.Is(err, errAccessStop) {
+		return nil
+	}
+	return err
 }
 
 func (p *joinPlan) description() string {
