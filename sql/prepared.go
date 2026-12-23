@@ -16,6 +16,8 @@ import (
 type PreparedQuery struct {
 	dialect    Dialect
 	template   Statement
+	reparse    func() Statement
+	selectOnly bool
 	namespaces namespaceRequirements
 	count      int
 	pooled     bool
@@ -28,7 +30,7 @@ type PreparedQuery struct {
 // LocalInspection reports whether execution can inspect only session/runtime
 // state. The immutable template can be classified without binding or copying.
 func (q *PreparedQuery) LocalInspection(dialects ...Dialect) bool {
-	return IsLocalInspectionStatement(q.template, dialects...)
+	return IsLocalInspectionStatement(q.templateStatement(), dialects...)
 }
 
 const preparedCounterShards = 128
@@ -44,6 +46,37 @@ type preparedCounter struct {
 // parameters because their expression SQL must survive database reopening.
 func Prepare(query string) (*PreparedQuery, error) {
 	return PrepareWithOptions(query, ParseOptions{})
+}
+
+// PrepareRetainedWithOptions gives a serialized owner a binding on the freshly
+// parsed tree. The immutable metadata tree is only reparsed if a caller asks
+// for metadata or creates an additional binding.
+func PrepareRetainedWithOptions(query string, options ParseOptions) (*PreparedQuery, *PreparedBinding, error) {
+	q, err := PrepareWithOptions(query, options)
+	if err != nil {
+		return nil, nil, err
+	}
+	binding := q.NewBinding()
+	if q.pooled {
+		b := q.makeBound(q.template, true)
+		b.retained = binding
+		binding.bound = b
+		q.template = nil
+		q.reparse = sync.OnceValue(func() Statement {
+			// The input has already passed the identical parser and options.
+			p := &Parser{tok: NewTokenizerWithOptions(query, options), parameters: true}
+			statements, _ := p.parse()
+			return statements[0]
+		})
+	}
+	return q, binding, nil
+}
+
+func (q *PreparedQuery) templateStatement() Statement {
+	if q.reparse != nil {
+		return q.reparse()
+	}
+	return q.template
 }
 
 func PrepareWithOptions(query string, options ParseOptions) (*PreparedQuery, error) {
@@ -72,9 +105,14 @@ func PrepareWithOptions(query string, options ParseOptions) (*PreparedQuery, err
 		return nil, fmt.Errorf("parameters are not supported in schema definitions")
 	}
 	q.namespaces = compileNamespaceRequirements(q.template)
-	if selectStmt, ok := q.template.(*SelectStmt); ok {
-		q.namespaces.rootRead = preparedSelectEligible(selectStmt)
+	switch stmt := q.template.(type) {
+	case *SelectStmt:
+		q.selectOnly = true
+		q.namespaces.rootRead = preparedSelectEligible(stmt)
+	case *UnionStmt:
+		q.selectOnly = true
 	}
+
 	q.pool.New = func() any { return q.newBound() }
 	return q, nil
 }
@@ -92,6 +130,9 @@ func reusableStatement(stmt Statement) bool {
 }
 
 func (q *PreparedQuery) NumInput() int { return q.count }
+
+// IsSelect reports whether the prepared statement returns a SELECT result.
+func (q *PreparedQuery) IsSelect() bool { return q.selectOnly }
 
 type limitBinding struct {
 	value  *int64
@@ -224,9 +265,17 @@ func (b *BoundQuery) Release() {
 }
 
 func (q *PreparedQuery) newBound() *BoundQuery {
+	return q.makeBound(q.templateStatement(), false)
+}
+
+func (q *PreparedQuery) makeBound(stmt Statement, owned bool) *BoundQuery {
 	b := &BoundQuery{query: q, literals: make([]*LiteralExpr, q.count)}
 	counter := &q.counters[(q.nextCounter.Add(1)-1)%preparedCounterShards]
-	stmt := b.clone(reflect.ValueOf(q.template)).Interface().(Statement)
+	if owned {
+		b.bindOwnedTree(reflect.ValueOf(stmt))
+	} else {
+		stmt = b.clone(reflect.ValueOf(stmt)).Interface().(Statement)
+	}
 	switch st := stmt.(type) {
 	case *SelectStmt:
 		if preparedSelectEligible(st) {
@@ -243,6 +292,55 @@ func (q *PreparedQuery) newBound() *BoundQuery {
 	}
 	b.statements = []Statement{stmt}
 	return b
+}
+
+// The parser just created this tree and no other owner can observe it.
+func (b *BoundQuery) bindOwnedTree(value reflect.Value) {
+	switch value.Kind() {
+	case reflect.Interface:
+		if value.IsNil() {
+			return
+		}
+		if parameter, ok := value.Interface().(*ParameterExpr); ok {
+			value.Set(reflect.ValueOf(b.parameterCell(parameter.Index)))
+		} else {
+			b.bindOwnedTree(value.Elem())
+		}
+	case reflect.Pointer:
+		if !value.IsNil() {
+			b.bindOwnedTree(value.Elem())
+			b.captureLimits(value.Elem())
+		}
+	case reflect.Struct:
+		for i := 0; i < value.NumField(); i++ {
+			if field := value.Field(i); field.CanSet() {
+				b.bindOwnedTree(field)
+			}
+		}
+	case reflect.Slice:
+		for i := 0; i < value.Len(); i++ {
+			b.bindOwnedTree(value.Index(i))
+		}
+	}
+}
+
+func (b *BoundQuery) parameterCell(index int) *LiteralExpr {
+	if b.literals[index] == nil {
+		b.literals[index] = &LiteralExpr{BoundParameter: true}
+	}
+	return b.literals[index]
+}
+
+func (b *BoundQuery) captureLimits(value reflect.Value) {
+	if value.Kind() != reflect.Struct {
+		return
+	}
+	for _, name := range []string{"Limit", "Offset"} {
+		param := value.FieldByName(name + "Param")
+		if param.IsValid() && param.Int() > 0 {
+			b.limits = append(b.limits, limitBinding{value: value.FieldByName(name).Addr().Interface().(*int64), index: int(param.Int()) - 1, offset: name == "Offset"})
+		}
+	}
 }
 
 // Reflection is confined to building a private tree on a pool miss (and cold
@@ -266,23 +364,11 @@ func (b *BoundQuery) clone(v reflect.Value) reflect.Value {
 				copy := *parameter
 				return reflect.ValueOf(&copy)
 			}
-			literal := b.literals[parameter.Index]
-			if literal == nil {
-				literal = &LiteralExpr{BoundParameter: true}
-				b.literals[parameter.Index] = literal
-			}
-			return reflect.ValueOf(literal)
+			return reflect.ValueOf(b.parameterCell(parameter.Index))
 		}
 		out := reflect.New(v.Type().Elem())
 		out.Elem().Set(b.clone(v.Elem()))
-		if out.Elem().Kind() == reflect.Struct {
-			for _, name := range []string{"Limit", "Offset"} {
-				param := out.Elem().FieldByName(name + "Param")
-				if param.IsValid() && param.Int() > 0 {
-					b.limits = append(b.limits, limitBinding{value: out.Elem().FieldByName(name).Addr().Interface().(*int64), index: int(param.Int()) - 1, offset: name == "Offset"})
-				}
-			}
-		}
+		b.captureLimits(out.Elem())
 		return out
 	case reflect.Struct:
 		out := reflect.New(v.Type()).Elem()
@@ -310,5 +396,5 @@ func (b *BoundQuery) clone(v reflect.Value) reflect.Value {
 // It never borrows a mutable execution tree or populates the hot execution pool.
 func (q *PreparedQuery) MetadataStatement() Statement {
 	b := &BoundQuery{query: q, metadata: true}
-	return b.clone(reflect.ValueOf(q.template)).Interface().(Statement)
+	return b.clone(reflect.ValueOf(q.templateStatement())).Interface().(Statement)
 }

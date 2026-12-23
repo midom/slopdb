@@ -54,7 +54,7 @@ func (s *Schema) tupleProjection(stmt *SelectStmt, plan *tupleReadPlan) (map[str
 func tupleProjectionColumns(info *TableInfo, needed map[string]bool) []pointDecodeMetadata {
 	columns := make([]pointDecodeMetadata, len(info.Columns))
 	for i, col := range info.Columns {
-		columns[i] = pointDecodeMetadata{name: col.Name, decode: needed[col.Name], kind: col.LogicalType().Kind, binary: col.Binary, collation: col.Collation, enums: col.EnumValues}
+		columns[i] = pointDecodeMetadata{name: col.Name, decode: needed[col.Name], kind: col.LogicalType().Kind, binary: col.Binary, collation: col.Collation, enums: col.EnumValues, missing: col.MissingValue}
 	}
 	return columns
 }
@@ -68,12 +68,14 @@ func decodeTupleProjection(data []byte, columns []pointDecodeMetadata, count int
 			}
 			continue
 		}
-		value := NewNullValue()
+		var value Value
 		if offset < len(data) {
 			var n int
 			value, n = decodeValue(data[offset:])
 			offset += n
 			value = decorateTypedValue(value, col.kind, col.binary, col.collation, col.enums)
+		} else {
+			value = col.missingValue()
 		}
 		row[col.name] = value
 	}

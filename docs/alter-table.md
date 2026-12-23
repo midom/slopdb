@@ -57,9 +57,11 @@ REAL/FLOAT/DOUBLE/DOUBLE PRECISION, TEXT, VARCHAR(n), BLOB and VARBINARY(n).
 USING expressions read the old
 row. Invalid conversions, unknown expressions, overflow, duplicate keys and
 constraint violations reject the statement. Defaults affect future inserts;
-changing a default does not replace existing values. Adding a column evaluates
-its default for existing rows. A populated table cannot receive a NOT NULL
-column whose backfill is NULL. PRIMARY KEY components always remain NOT NULL.
+changing a default does not replace existing values. Adding an appended column
+with a constant default and no constraints that require checking existing rows
+is a catalog-only change. Older rows read the original constant from the
+catalog. A populated table cannot receive a NOT NULL column whose backfill is
+NULL. PRIMARY KEY components always remain NOT NULL.
 
 MODIFY and CHANGE replace the column definition, including its default,
 nullability, inline CHECK and REFERENCES clauses; existing key constraints remain.

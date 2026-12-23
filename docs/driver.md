@@ -80,3 +80,12 @@ The path registry synchronizes engine connection/close operations only. Queries
 never acquire its global mutex. A path opened independently with `db.Open` is not
 automatically registered: use `NewConnector` when sharing that existing handle.
 The driver adds no network transport and no separate storage engine.
+
+### Direct statement cache
+
+Enable reuse for repeated parameterized `ExecContext` and `QueryContext` calls
+with `driver.OpenDBWithOptions(native, driver.ConnectorOptions{CacheDirectStatements: true})`.
+For a directory-backed pool, call `OpenConnector(path)` on a
+`driver.Driver{ConnectorOptions: driver.ConnectorOptions{CacheDirectStatements: true}}`
+and pass the connector to `sql.OpenDB`. Each connection retains up to 32 direct
+statements with SQL text of at most 16 KiB each. The cache defaults to off.

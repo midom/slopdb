@@ -67,7 +67,7 @@ func (s *Schema) walkTypedScalarCount(t *typedAggregate, info *TableInfo, needed
 				}
 			}
 		}
-		decodeTypedRow(data, layout, row)
+		decodeTypedRow(data, layout, row, columns)
 		accepted, err := t.where.evalPredicate(row)
 		if err != nil {
 			return err

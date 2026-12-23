@@ -247,10 +247,13 @@ func (p *PointUpdate) Run(ctx context.Context) (int64, error) {
 		offsets = make([]int, len(p.info.Columns)+1)
 	}
 	offset := 0
+	shortRow := false
 	for i := range p.info.Columns {
 		offsets[i] = offset
 		if offset >= len(data) {
-			values[i] = NewNullValue()
+			col := p.info.Columns[i]
+			values[i] = decorateColumnValue(missingColumnValue(col.MissingValue), col)
+			shortRow = true
 			continue
 		}
 		if p.decodeColumns != nil && !p.decodeColumns[i] {
@@ -363,8 +366,14 @@ func (p *PointUpdate) Run(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	changes := int64(1)
-	if p.schema.MySQLMode() && !p.schema.mysqlFoundRows() && bytes.Equal(data, encoded) {
-		changes = 0
+	if p.schema.MySQLMode() && !p.schema.mysqlFoundRows() {
+		original := data
+		if shortRow {
+			original = encodeRow(decodeRow(data, p.info), p.info)
+		}
+		if bytes.Equal(original, encoded) {
+			changes = 0
+		}
 	}
 	if p.schema.inTx && len(p.indexes) == 0 {
 		p.schema.txPut(p.key, encoded)

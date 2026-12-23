@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"container/list"
 	"context"
 	stdsql "database/sql"
 	sqldriver "database/sql/driver"
@@ -26,6 +27,9 @@ type conn struct {
 	active             *rows
 	transaction        *transaction
 	statements         map[*statement]struct{}
+	direct             map[directStatementKey]*list.Element
+	directLRU          list.List
+	cacheDirect        bool
 	release            func() error
 }
 
@@ -63,15 +67,54 @@ func (c *conn) prepare(ctx context.Context, query string) (*statement, error) {
 	if e != nil {
 		return nil, c.observed(e)
 	}
-	selectOnly, e := selectQuery(query, c.session)
-	if e != nil {
-		_ = native.Close()
-		return nil, e
-	}
-	stmt := &statement{connection: c, query: query, native: native, generation: c.generation, inputs: native.NumInput(), selectOnly: selectOnly}
+	stmt := &statement{connection: c, query: query, native: native, generation: c.generation, inputs: native.NumInput(), selectOnly: native.IsSelect()}
 	c.statements[stmt] = struct{}{}
 	return stmt, nil
 }
+
+const directStatementLimit = 32
+const maxCachedStatementBytes = 16 << 10
+
+type directStatementKey struct {
+	options nativesql.ParseOptions
+	query   string
+}
+type directStatement struct {
+	key  directStatementKey
+	stmt *statement
+}
+
+func (c *conn) prepareDirect(ctx context.Context, query string) (stmt *statement, temporary bool, err error) {
+	cacheable := c.cacheDirect && len(query) <= maxCachedStatementBytes
+	key := directStatementKey{query: query}
+	if cacheable {
+		key.options = c.session.ParseOptions()
+		if entry := c.direct[key]; entry != nil {
+			c.directLRU.MoveToFront(entry)
+			// Native execution invalidates catalog-dependent plans itself.
+			return entry.Value.(directStatement).stmt, false, nil
+		}
+	}
+	native, err := c.session.PrepareRetainedContext(ctx, query)
+	if err != nil {
+		return nil, false, c.observed(err)
+	}
+	stmt = &statement{connection: c, query: query, native: native, generation: c.generation, inputs: native.NumInput(), selectOnly: native.IsSelect()}
+	if !cacheable {
+		return stmt, true, nil
+	}
+	if c.direct == nil {
+		c.direct = make(map[directStatementKey]*list.Element)
+	}
+	if c.directLRU.Len() >= directStatementLimit {
+		old := c.directLRU.Remove(c.directLRU.Back()).(directStatement)
+		delete(c.direct, old.key)
+		_ = old.stmt.close()
+	}
+	c.direct[key] = c.directLRU.PushFront(directStatement{key: key, stmt: stmt})
+	return stmt, false, nil
+}
+
 func (c *conn) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -89,6 +132,11 @@ func (c *conn) Close() error {
 		_ = statement.native.Close()
 	}
 	c.statements = nil
+	for element := c.directLRU.Front(); element != nil; element = element.Next() {
+		_ = element.Value.(directStatement).stmt.close()
+	}
+	c.directLRU.Init()
+	c.direct = nil
 	c.mu.Unlock()
 	// Rows.Close releases the native session gate and then updates this connection.
 	// Never retain the connection mutex while invoking it.
@@ -180,11 +228,15 @@ func (c *conn) ExecContext(ctx context.Context, query string, arguments []sqldri
 	if len(args) == 0 {
 		result, e = c.session.ExecContext(ctx, query)
 	} else {
-		var statement *db.Stmt
-		statement, e = c.session.PrepareContext(ctx, query)
-		if e == nil {
-			defer statement.Close()
-			result, e = c.session.ExecPreparedContext(ctx, statement, args...)
+		stmt, temporary, err := c.prepareDirect(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		if temporary {
+			defer stmt.close()
+		}
+		if e = stmt.ensure(ctx); e == nil {
+			result, e = c.session.ExecPreparedContext(ctx, stmt.native, args...)
 		}
 	}
 	if e != nil {
@@ -205,16 +257,21 @@ func (c *conn) QueryContext(ctx context.Context, query string, arguments []sqldr
 	if len(args) == 0 {
 		return c.queryText(ctx, query)
 	}
-	statement, e := c.prepare(ctx, query)
+	stmt, temporary, e := c.prepareDirect(ctx, query)
 	if e != nil {
 		return nil, e
 	}
-	result, e := statement.queryRows(ctx, args)
+	result, e := stmt.queryRows(ctx, args)
+	if temporary {
+		if e != nil {
+			_ = stmt.close()
+		} else {
+			result.temporary = stmt
+		}
+	}
 	if e != nil {
-		statement.close()
 		return nil, e
 	}
-	result.temporary = statement
 	return result, nil
 }
 func (c *conn) CheckNamedValue(value *sqldriver.NamedValue) error { return checkNamedValue(value) }
@@ -402,28 +459,6 @@ var (
 	_ sqldriver.StmtExecContext    = (*statement)(nil)
 	_ sqldriver.StmtQueryContext   = (*statement)(nil)
 )
-
-// Native Prepare already validates a single statement. SELECT necessarily
-// produces a SelectStmt/UnionStmt, so ordinary direct queries need no second
-// parse or metadata AST clone merely to choose the Rows API.
-func selectQuery(query string, session *db.Session) (bool, error) {
-	first := nativesql.NewTokenizerWithOptions(query, session.ParseOptions()).Next()
-	if first.Type == nativesql.TokKeyword && strings.EqualFold(first.Value, "SELECT") {
-		return true, nil
-	}
-	if first.Type != nativesql.TokLParen && !(first.Type == nativesql.TokKeyword && strings.EqualFold(first.Value, "WITH")) {
-		return false, nil
-	}
-	parsed, e := nativesql.PrepareWithOptions(query, session.ParseOptions())
-	if e != nil {
-		return false, e
-	}
-	switch parsed.MetadataStatement().(type) {
-	case *nativesql.SelectStmt, *nativesql.UnionStmt:
-		return true, nil
-	}
-	return false, nil
-}
 
 // A plain query must not allocate a PreparedQuery's plan-counter shards or
 // sync.Pool. The native Query API validates SELECTs as one statement itself.

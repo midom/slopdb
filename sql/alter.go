@@ -68,8 +68,29 @@ func (s *Schema) AlterTable(a *AlterTableStmt) error {
 	if a.Operation == "CONVERT_CHARSET" {
 		return s.convertMySQLCharset(info, a.NewName)
 	}
-	if a.Operation == "ADD_COLUMN" && a.IfNotExists && slices.ContainsFunc(info.Columns, func(c ColumnDef) bool { return c.Name == a.Column.Name }) {
-		return nil
+	if a.Operation == "ADD_COLUMN" {
+		if slices.ContainsFunc(info.Columns, func(c ColumnDef) bool { return c.Name == a.Column.Name }) {
+			if a.IfNotExists {
+				return nil
+			}
+			return fmt.Errorf("duplicate column: %s", a.Column.Name)
+		}
+		if metadataColumnAddition(a) {
+			col := s.addedColumn(info, a.Column)
+			if missing, ok := s.metadataColumnDefault(info, col); ok {
+				col.MissingValue = missing
+				info.Columns = append(info.Columns, col)
+				if err := validateConstraintExpressions(info); err != nil {
+					return err
+				}
+				if err := s.initializeConstraintNames(info, false); err != nil {
+					return err
+				}
+				delete(s.distributions, info.Name)
+				s.catalogLookup = nil
+				return s.saveSchema()
+			}
+		}
 	}
 	if a.Operation == "DROP_COLUMN" && a.IfExists && !slices.ContainsFunc(info.Columns, func(c ColumnDef) bool { return c.Name == a.OldColName }) {
 		return nil
@@ -229,24 +250,7 @@ func (s *Schema) AlterTable(a *AlterTableStmt) error {
 		}
 	}
 	if a.Operation == "ADD_COLUMN" {
-		if _, e := column(a.Column.Name); e == nil {
-			if a.IfNotExists {
-				return s.restoreAlterRows(&oldInfo, entries, rows)
-			}
-			return fmt.Errorf("duplicate column: %s", a.Column.Name)
-		}
-		col := *a.Column
-		s.stampColumnDefinitions(&col)
-		col.MySQL = col.MySQL || s.MySQLMode()
-		if col.ColType == ColText && !col.Binary && col.Collation == "" {
-			col.Collation = info.DefaultCollation
-		}
-		if col.Default != nil {
-			col.DefaultSQL = formatExpr(col.Default)
-		}
-		if col.Check != nil {
-			col.CheckSQL = formatExpr(col.Check)
-		}
+		col := s.addedColumn(info, a.Column)
 		info.Columns = append(info.Columns, col)
 		for _, row := range rows {
 			v := NewNullValue()
@@ -515,6 +519,10 @@ func (s *Schema) AlterTable(a *AlterTableStmt) error {
 				return e
 			}
 		}
+	}
+	// Every row now has the complete physical layout.
+	for i := range info.Columns {
+		info.Columns[i].MissingValue = ""
 	}
 	delete(s.distributions, info.Name)
 	s.catalogLookup = nil

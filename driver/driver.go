@@ -21,21 +21,30 @@ func init() { stdsql.Register("slopdb", registeredDriver) }
 var registeredDriver = &Driver{}
 
 // Driver opens native SlopDB database directories; DSNs are plain paths.
-type Driver struct{}
+type Driver struct {
+	ConnectorOptions
+}
 
-func (*Driver) Open(name string) (sqldriver.Conn, error) {
-	connector, e := registeredDriver.OpenConnector(name)
+func (d *Driver) Open(name string) (sqldriver.Conn, error) {
+	connector, e := d.OpenConnector(name)
 	if e != nil {
 		return nil, e
 	}
 	return connector.Connect(context.Background())
 }
-func (*Driver) OpenConnector(name string) (sqldriver.Connector, error) {
+func (d *Driver) OpenConnector(name string) (sqldriver.Connector, error) {
 	path, e := canonicalPath(name)
 	if e != nil {
 		return nil, e
 	}
-	return &Connector{path: path}, nil
+	return &Connector{path: path, options: d.ConnectorOptions}, nil
+}
+
+// ConnectorOptions controls optional behavior for each connection in a pool.
+type ConnectorOptions struct {
+	// CacheDirectStatements retains a bounded per-connection cache for
+	// parameterized ExecContext and QueryContext calls.
+	CacheDirectStatements bool
 }
 
 // Connector embeds an existing Database or opens a shared directory. A
@@ -43,24 +52,34 @@ func (*Driver) OpenConnector(name string) (sqldriver.Connector, error) {
 type Connector struct {
 	database *db.Database
 	path     string
+	options  ConnectorOptions
 }
 
 func NewConnector(database *db.Database) (*Connector, error) {
+	return NewConnectorWithOptions(database, ConnectorOptions{})
+}
+
+func NewConnectorWithOptions(database *db.Database, options ConnectorOptions) (*Connector, error) {
 	if database == nil {
 		return nil, errors.New("slopdb: nil database")
 	}
-	return &Connector{database: database}, nil
+	return &Connector{database: database, options: options}, nil
 }
 
 // OpenDB creates a standard pool over a caller-owned native Database.
 func OpenDB(database *db.Database) (*stdsql.DB, error) {
-	connector, e := NewConnector(database)
+	return OpenDBWithOptions(database, ConnectorOptions{})
+}
+
+// OpenDBWithOptions creates a standard pool with the supplied options.
+func OpenDBWithOptions(database *db.Database, options ConnectorOptions) (*stdsql.DB, error) {
+	connector, e := NewConnectorWithOptions(database, options)
 	if e != nil {
 		return nil, e
 	}
 	return stdsql.OpenDB(connector), nil
 }
-func (*Connector) Driver() sqldriver.Driver { return registeredDriver }
+func (c *Connector) Driver() sqldriver.Driver { return &Driver{ConnectorOptions: c.options} }
 func (c *Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 	if e := ctx.Err(); e != nil {
 		return nil, e
@@ -88,7 +107,7 @@ func (c *Connector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 		}
 		return nil, e
 	}
-	return &conn{database: database, session: session, release: release, statements: make(map[*statement]struct{})}, nil
+	return &conn{database: database, session: session, release: release, statements: make(map[*statement]struct{}), cacheDirect: c.options.CacheDirectStatements}, nil
 }
 
 type pathDatabase struct {

@@ -356,7 +356,19 @@ func (p *schemaChangePlanner) alter(st *AlterTableStmt, online bool) error {
 			p.add(st.Operation, st.Table, "no-op", schemaExclusiveLock, "The column already exists.", false, false, false)
 			return nil
 		}
-		info.Columns = append(info.Columns, *st.Column)
+		definition := *st.Column
+		if p.schema.PostgresMode() {
+			postgresColumnDefinition(&definition)
+		}
+		col := p.schema.addedColumn(info, &definition)
+		if metadataColumnAddition(st) {
+			if missing, ok := p.schema.metadataColumnDefault(info, col); ok {
+				col.MissingValue = missing
+				work, detail = "catalog-only", "Stores the existing rows' constant value in table metadata."
+				scan, rewrite, indexes = false, false, false
+			}
+		}
+		info.Columns = append(info.Columns, col)
 	case "DROP_COLUMN":
 		if _, err := column(); err != nil {
 			if !st.IfExists {

@@ -195,14 +195,14 @@ func (s *Schema) CheckIntegrity() (report IntegrityReport, err error) {
 }
 
 // Unlike the compatibility decoder, diagnostic decoding rejects truncated or
-// unknown values. Older rows may omit columns added by ALTER TABLE; those map
-// to NULL, as they do in ordinary SELECT, and constraints are still checked.
+// unknown values. Older rows may omit appended columns; use the catalog value
+// and still check the constraints.
 func decodeIntegrityRow(data []byte, info *TableInfo) (map[string]Value, error) {
 	row := make(map[string]Value, len(info.Columns))
 	offset := 0
 	for _, column := range info.Columns {
 		if offset == len(data) {
-			row[column.Name] = NewNullValue()
+			row[column.Name] = decorateColumnValue(missingColumnValue(column.MissingValue), column)
 			continue
 		}
 		remaining := data[offset:]

@@ -205,19 +205,23 @@ func (t *typedAggregate) rawScan(s *Schema) *typedRawScan {
 // decodeRow fills synthetic boolean slots while walking the encoded row. TEXT
 // used only by proven predicates needs no string allocation. Unusual physical
 // tags fall back per row instead of trusting a declared type blindly.
-func (scan *typedRawScan) decodeRow(data []byte, layout []int, row []Value) bool {
+func (scan *typedRawScan) decodeRow(data []byte, layout []int, row []Value, columns ...[]scanColumn) bool {
 	offset := 0
-	for _, slot := range layout {
+	for i, slot := range layout {
 		rest := data[offset:]
 		if slot < 0 {
 			offset += skipTypedEncodedValue(rest)
 			continue
 		}
+		if len(rest) == 0 && len(columns) != 0 && columns[0][i].definition.MissingValue != "" {
+			decodeTypedRow(data, layout, row, columns...)
+			return false
+		}
 		n := 0
 		if len(scan.bySlot[slot]) != 0 {
 			text, null, used, ok := rawTypedText(rest)
 			if !ok {
-				decodeTypedRow(data, layout, row)
+				decodeTypedRow(data, layout, row, columns...)
 				return false
 			}
 			n = used

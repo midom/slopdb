@@ -7939,7 +7939,7 @@ func decodeRow(data []byte, info *TableInfo) map[string]Value {
 	offset := 0
 	for _, col := range info.Columns {
 		if offset >= len(data) {
-			row[col.Name] = NewNullValue()
+			row[col.Name] = decorateColumnValue(missingColumnValue(col.MissingValue), col)
 			continue
 		}
 		v, n := decodeValue(data[offset:])

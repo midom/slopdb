@@ -44,10 +44,10 @@ func (db *Database) Prepare(query string) (*Stmt, error) {
 // operator templates, rebinding parameters and invalidating metadata on schema
 // or statistics changes.
 func (db *Database) PrepareContext(ctx context.Context, query string) (*Stmt, error) {
-	return db.prepareContext(ctx, query, db.ParseOptions())
+	return db.prepareContext(ctx, query, db.ParseOptions(), false)
 }
 
-func (db *Database) prepareContext(ctx context.Context, query string, options sql.ParseOptions) (*Stmt, error) {
+func (db *Database) prepareContext(ctx context.Context, query string, options sql.ParseOptions, retained bool) (*Stmt, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -57,7 +57,14 @@ func (db *Database) prepareContext(ctx context.Context, query string, options sq
 	if db.closed.Load() {
 		return nil, errors.New("database closed")
 	}
-	p, err := sql.PrepareWithOptions(query, options)
+	var p *sql.PreparedQuery
+	var binding *sql.PreparedBinding
+	var err error
+	if retained {
+		p, binding, err = sql.PrepareRetainedWithOptions(query, options)
+	} else {
+		p, err = sql.PrepareWithOptions(query, options)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("prepare: %w", err)
 	}
@@ -67,7 +74,7 @@ func (db *Database) prepareContext(ctx context.Context, query string, options sq
 	if db.closed.Load() {
 		return nil, errors.New("database closed")
 	}
-	return &Stmt{text: query, db: db, query: p, generation: db.generation.Load()}, nil
+	return &Stmt{text: query, db: db, query: p, binding: binding, generation: db.generation.Load()}, nil
 }
 
 func (s *Session) Prepare(query string) (*Stmt, error) {
@@ -75,6 +82,16 @@ func (s *Session) Prepare(query string) (*Stmt, error) {
 }
 
 func (s *Session) PrepareContext(ctx context.Context, query string) (*Stmt, error) {
+	return s.prepareContext(ctx, query, false)
+}
+
+// PrepareRetainedContext prepares a session-local statement for an adapter
+// that serializes its calls and retains the first execution tree.
+func (s *Session) PrepareRetainedContext(ctx context.Context, query string) (*Stmt, error) {
+	return s.prepareContext(ctx, query, true)
+}
+
+func (s *Session) prepareContext(ctx context.Context, query string, retained bool) (*Stmt, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -89,7 +106,7 @@ func (s *Session) PrepareContext(ctx context.Context, query string) (*Stmt, erro
 	if s.closed || s.closing.Load() || s.db.closed.Load() {
 		return nil, ErrSessionClosed
 	}
-	p, err := s.db.prepareContext(ctx, query, s.effectiveParseOptions())
+	p, err := s.db.prepareContext(ctx, query, s.effectiveParseOptions(), retained)
 	if err == nil {
 		p.session = s
 		p.dialect = s.schema.Dialect()
@@ -123,8 +140,9 @@ func (tx *Tx) PrepareContext(ctx context.Context, query string) (*Stmt, error) {
 // require more than one build; no parameter values or results are cached.
 func (s *Stmt) PlanStats() sql.PreparedPlanStats { return s.query.PlanStats() }
 
-func (s *Stmt) NumInput() int { return s.query.NumInput() }
-func (s *Stmt) Close() error  { s.closed.Store(true); return nil }
+func (s *Stmt) NumInput() int  { return s.query.NumInput() }
+func (s *Stmt) IsSelect() bool { return s.query.IsSelect() }
+func (s *Stmt) Close() error   { s.closed.Store(true); return nil }
 
 func (s *Stmt) Exec(args ...any) (*ExecResult, error) {
 	return s.ExecContext(context.Background(), args...)

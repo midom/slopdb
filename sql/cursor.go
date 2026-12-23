@@ -292,6 +292,7 @@ func (c *RowCursor) compileSourceColumns(info *TableInfo) []cursorSourceColumn {
 			continue
 		}
 		m.kind, m.binary, m.collation, m.enums = column.LogicalType().Kind, column.Binary, column.Collation, column.EnumValues
+		m.missing = column.MissingValue
 		c.sourceFields++
 		if qualified && !strings.Contains(column.Name, ".") {
 			m.aliasName = alias + "." + column.Name
@@ -321,7 +322,7 @@ func (c *RowCursor) decodeSourceRow(data []byte, columns []cursorSourceColumn) m
 			}
 			continue
 		}
-		value := NewNullValue()
+		var value Value
 		if offset < len(data) {
 			var n int
 			previous := c.source[column.name]
@@ -331,6 +332,8 @@ func (c *RowCursor) decodeSourceRow(data []byte, columns []cursorSourceColumn) m
 			value, n = decodePointValueInto(data[offset:], previous)
 			value = decorateTypedValue(value, column.kind, column.binary, column.collation, column.enums)
 			offset += n
+		} else {
+			value = column.missingValue()
 		}
 		// NULL clears the visible value, while a bounded, exclusively private
 		// buffer can survive for the next non-NULL row in this cursor.

@@ -90,6 +90,7 @@ type ColumnDef struct {
 	NotNull              bool
 	Default              Expression `json:"-"`
 	DefaultSQL           string     `json:"default_sql,omitempty"`
+	MissingValue         string     `json:"missing_value,omitempty"` // base64-encoded value for rows that predate this column
 	PrimaryKey           bool
 	Unique               bool
 	Check                Expression `json:"-"`

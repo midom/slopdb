@@ -211,9 +211,10 @@ func decodeScanRowMode(data []byte, columns []scanColumn, row map[string]Value, 
 	for _, c := range columns {
 		if offset >= len(data) {
 			if c.needed {
-				row[c.name] = NewNullValue()
+				value := decorateColumnValue(missingColumnValue(c.definition.MissingValue), c.definition)
+				row[c.name] = value
 				if c.qualified != "" {
-					row[c.qualified] = NewNullValue()
+					row[c.qualified] = value
 				}
 			}
 			continue

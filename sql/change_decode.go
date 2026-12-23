@@ -9,7 +9,7 @@ func DecodeStoredRow(data []byte, columns []ColumnDef) ([]Value, error) {
 	values := make([]Value, len(columns))
 	for i, column := range columns {
 		if len(data) == 0 {
-			values[i] = NewNullValue()
+			values[i] = decorateColumnValue(missingColumnValue(column.MissingValue), column)
 			continue
 		}
 		value, n := decodeValue(data)

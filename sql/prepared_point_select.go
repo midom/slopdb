@@ -135,7 +135,7 @@ func decodePointRowInto(data []byte, info *TableInfo, p *preparedExecutionPlan, 
 			continue
 		}
 		if offset >= len(data) {
-			row[col.name] = NewNullValue()
+			row[col.name] = col.missingValue()
 			continue
 		}
 		var previous Value
@@ -199,13 +199,15 @@ func decodePointProjectionInto(data []byte, info *TableInfo, p *preparedExecutio
 		if selected {
 			previous = row[col.name]
 		}
-		value := NewNullValue()
+		var value Value
 		if offset < len(data) {
 			var n int
 			value, n = decodePointValueInto(data[offset:], previous)
 			offset += n
+			value = decorateTypedValue(value, col.kind, col.binary, col.collation, col.enums)
+		} else {
+			value = col.missingValue()
 		}
-		value = decorateTypedValue(value, col.kind, col.binary, col.collation, col.enums)
 		condition[col.name] = value
 		if selected {
 			row[col.name] = value
@@ -239,6 +241,11 @@ type pointDecodeMetadata struct {
 	binary, decode, project bool
 	collation               Collation
 	enums                   []string
+	missing                 string
+}
+
+func (col pointDecodeMetadata) missingValue() Value {
+	return decorateTypedValue(missingColumnValue(col.missing), col.kind, col.binary, col.collation, col.enums)
 }
 
 // preparePhysicalReadProjection is shared by point and bounded primary reads.
@@ -333,6 +340,7 @@ func (s *Schema) preparePhysicalReadProjection(stmt *SelectStmt, info *TableInfo
 				m.binary = col.Binary
 				m.collation = col.Collation
 				m.enums = col.EnumValues
+				m.missing = col.MissingValue
 			}
 			for _, projected := range p.pointProjection {
 				if projected.Name == col.Name {

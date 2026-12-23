@@ -709,9 +709,9 @@ func (s *Schema) walkTypedAggregate(t *typedAggregate, info *TableInfo, needed m
 		}
 		row := batch[rows*t.width : (rows+1)*t.width]
 		if raw != nil {
-			rawRows[rows] = raw.decodeRow(data, layout, row)
+			rawRows[rows] = raw.decodeRow(data, layout, row, columns)
 		} else {
-			decodeTypedRow(data, layout, row)
+			decodeTypedRow(data, layout, row, columns)
 		}
 		rows++
 		if rows == typedBatchRows {
@@ -746,12 +746,15 @@ func resetTypedBatch(batch []Value) {
 // constructing strings/blobs. Old rows missing ALTER-added columns yield NULL.
 // The destination is private scratch: decoding a later row can overwrite its
 // previous BLOB contents. Retained values must be copied before reusing it.
-func decodeTypedRow(data []byte, layout []int, row []Value) {
+func decodeTypedRow(data []byte, layout []int, row []Value, columns ...[]scanColumn) {
 	offset := 0
-	for _, slot := range layout {
+	for i, slot := range layout {
 		if offset >= len(data) {
 			if slot >= 0 {
 				row[slot] = NewNullValue()
+				if len(columns) != 0 {
+					row[slot] = missingColumnValue(columns[0][i].definition.MissingValue)
+				}
 			}
 			continue
 		}

@@ -141,9 +141,9 @@ func (s *Schema) walkTypedOrderedAggregate(t *typedAggregate, info *TableInfo, n
 		}
 		row := batch[rows*t.width : (rows+1)*t.width]
 		if raw != nil {
-			rawRows[rows] = raw.decodeRow(data, layout, row)
+			rawRows[rows] = raw.decodeRow(data, layout, row, columns)
 		} else {
-			decodeTypedRow(data, layout, row)
+			decodeTypedRow(data, layout, row, columns)
 		}
 		rows++
 		if rows == typedBatchRows {
