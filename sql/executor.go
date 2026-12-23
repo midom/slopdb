@@ -792,28 +792,17 @@ func (s *Schema) DropTable(stmt *DropTableStmt) error {
 	for idxName, idx := range s.indexes {
 		if idx.Table == name {
 			idxPrefix := []byte(s.indexDataPrefix(idxName))
-			s.removeRange(idxPrefix, append(idxPrefix, 0xFF))
+			if err := s.removeRange(idxPrefix, prefixSuccessor(idxPrefix)); err != nil {
+				return err
+			}
 			delete(s.indexes, idxName)
 		}
 	}
 	s.saveIndexes()
 
-	prefix := s.tableDataPrefix(name)
-	if s.inTx {
-		iter := s.txNewIterator()
-		for ; iter.Valid(); iter.Next() {
-			key := string(iter.Key().UserKey)
-			if !strings.HasPrefix(key, prefix) {
-				if key > prefix {
-					break
-				}
-				continue
-			}
-			s.txDelete(iter.Key().UserKey)
-		}
-		iter.Close()
-	} else {
-		s.removeRange([]byte(prefix), []byte(prefix+"\xff"))
+	prefix := []byte(s.tableDataPrefix(name))
+	if err := s.removeRange(prefix, prefixSuccessor(prefix)); err != nil {
+		return err
 	}
 
 	delete(s.autoincUnsigned, s.rowCounterKey(name))
@@ -888,43 +877,13 @@ func (s *Schema) UpdateStats() error {
 }
 
 func (s *Schema) countRows(tableName string) int64 {
-	prefix := s.tableDataPrefix(tableName)
-	var count int64
-	var iter storage.Iterator
-	if s.inTx {
-		iter = s.txNewIterator()
-	} else {
-		iter = s.newIterator()
-	}
+	prefix := []byte(s.tableDataPrefix(tableName))
+	iter := s.newKeyRangeReader(prefix, prefixSuccessor(prefix), false, "RangeScan")
 	defer iter.Close()
-
-	for iter.Valid() {
-		key := string(iter.Key().UserKey)
-		if !strings.HasPrefix(key, prefix) {
-			if key > prefix {
-				break
-			}
-			iter.Next()
-			continue
-		}
+	var count int64
+	for ; iter.Valid(); iter.Next() {
 		count++
-		iter.Next()
 	}
-
-	if s.inTx {
-		for _, w := range s.txWrites {
-			keyStr := string(w.key)
-			if !strings.HasPrefix(keyStr, prefix) {
-				continue
-			}
-			if w.del {
-				count--
-			} else {
-				count++
-			}
-		}
-	}
-
 	return count
 }
 
@@ -2469,14 +2428,17 @@ func (s *Schema) remove(key []byte) error {
 	return s.lsm.Delete(key)
 }
 func (s *Schema) removeRange(start, end []byte) error {
-	iter := s.newIterator()
+	iter := s.newKeyRangeReader(start, end, false, "RangeScan")
 	var keys [][]byte
-	iter.Seek(start)
-	for iter.Valid() && bytes.Compare(iter.Key().UserKey, end) < 0 {
+	for iter.Valid() {
 		keys = append(keys, copyBytes(iter.Key().UserKey))
 		iter.Next()
 	}
+	err := storage.IteratorError(iter)
 	iter.Close()
+	if err != nil {
+		return err
+	}
 	for _, key := range keys {
 		if err := s.remove(key); err != nil {
 			return err
@@ -2945,7 +2907,7 @@ func (s *Schema) CreateIndex(stmt *CreateIndexStmt) error {
 	var indexEntries []storage.Mutation
 	values := make(map[string]bool)
 	prefix := []byte(s.tableDataPrefix(tableName))
-	iter := s.newIteratorSeek(prefix)
+	iter := s.newBorrowedRangeIterator(prefix, prefixSuccessor(prefix), false)
 	for iter.Valid() && bytes.HasPrefix(iter.Key().UserKey, prefix) {
 		if err := s.checkInterrupt(); err != nil {
 			iter.Close()
@@ -3451,8 +3413,8 @@ func (s *Schema) findMatchingRowsViaIndex(where Expression, tableName string) ([
 	prefix := []byte(prefixStr)
 
 	var rowKeys [][]byte
-	iter := s.newIterator()
-	iter.Seek(prefix)
+	iter := s.newKeyRangeReader(prefix, prefixSuccessor(prefix), false, "RangeScan")
+	defer iter.Close()
 
 	for iter.Valid() {
 		key := string(iter.Key().UserKey)
@@ -3461,13 +3423,11 @@ func (s *Schema) findMatchingRowsViaIndex(where Expression, tableName string) ([
 		}
 		rest := indexedRowKey(matchingIdx, []byte(key), len(prefixStr))
 		if rest == nil {
-			iter.Close()
 			return nil, false
 		}
 		rowKeys = append(rowKeys, append([]byte(nil), rest...))
 		iter.Next()
 	}
-	iter.Close()
 
 	if storage.IteratorError(iter) != nil {
 		return nil, false
@@ -4173,15 +4133,11 @@ func (s *Schema) checkUniqueViaIndex(tableName, colName string, val Value, exclu
 		return nil
 	}
 	seekPrefix := []byte(indexValuePrefix(idx, val))
-	iter := s.newIterator()
+	iter := s.newKeyRangeReader(seekPrefix, prefixSuccessor(seekPrefix), false, "RangeScan")
 	defer iter.Close()
 
-	iter.Seek(seekPrefix)
 	for iter.Valid() {
 		key := iter.Key().UserKey
-		if !bytes.HasPrefix(key, seekPrefix) {
-			break
-		}
 		rowKey := key[len(seekPrefix):]
 		if excludeKey != nil && bytes.Equal(rowKey, excludeKey) {
 			iter.Next()
@@ -4193,26 +4149,11 @@ func (s *Schema) checkUniqueViaIndex(tableName, colName string, val Value, exclu
 }
 
 func (s *Schema) checkUniqueScan(tableName string, colNames []string, row map[string]Value, excludeKey []byte, info *TableInfo) error {
-	prefix := s.tableDataPrefix(tableName)
-	var iter storage.Iterator
-	if s.inTx {
-		iter = s.txNewIterator()
-	} else {
-		iter = s.newIterator()
-	}
+	prefix := []byte(s.tableDataPrefix(tableName))
+	iter := s.newBorrowedRangeIterator(prefix, prefixSuccessor(prefix), false)
 	defer iter.Close()
 
-	iter.Seek([]byte(prefix))
 	for iter.Valid() {
-		key := string(iter.Key().UserKey)
-		if !strings.HasPrefix(key, prefix) {
-			if key > prefix {
-				break
-			}
-			iter.Next()
-			continue
-		}
-
 		if excludeKey != nil && bytes.Equal(iter.Key().UserKey, excludeKey) {
 			iter.Next()
 			continue
@@ -5785,19 +5726,9 @@ func (s *Schema) scanTableLimit(tableName string, info *TableInfo, prefix string
 	}
 	var rows []map[string]Value
 	var keys []string
-	var iter storage.Iterator
-	if s.inTx {
-		iter = s.txNewIterator()
-	} else {
-		iter = s.newIterator()
-	}
+	lower := []byte(prefix)
+	iter := s.newBorrowedRangeIterator(lower, prefixSuccessor(lower), reverse)
 	defer iter.Close()
-	if reverse {
-		iter.Seek([]byte(prefix + "\xff"))
-		iter.Prev()
-	} else {
-		iter.Seek([]byte(prefix))
-	}
 	for n := 0; iter.Valid(); n++ {
 		if n%128 == 0 {
 			if err := s.checkInterrupt(); err != nil {

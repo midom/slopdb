@@ -285,26 +285,6 @@ func (s *Schema) schemaMultiGet(keys [][]byte) (results []storage.PointValue, er
 	return values, nil
 }
 
-func (s *Schema) newIteratorSeek(key []byte) storage.Iterator {
-	if s.temporaryKey(key) {
-		base := s.lsm.NewIteratorSeek(key)
-		if s.inTx && len(s.txWrites) > 0 {
-			base = s.txIterator(base, nil, nil)
-			base.Seek(key)
-		}
-		return s.profileReader(base, "Scan")
-	}
-	if s.inTx && len(s.txWrites) > 0 {
-		it := s.txNewIterator()
-		it.Seek(key)
-		return it
-	}
-	if s.statementActive {
-		return s.profileReader(s.lsm.NewIteratorAtSeek(s.statementSnapshot, key), "Scan")
-	}
-	return s.profileReader(s.lsm.NewIteratorSeek(key), "Scan")
-}
-
 func (s *Schema) newRangeIterator(lower, upper []byte, reverse bool) storage.Iterator {
 	var base storage.Iterator
 	overlay := s.inTx && len(s.txWrites) > 0

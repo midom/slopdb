@@ -633,15 +633,9 @@ func (s *Schema) scanJoinTable(table, alias string, info *TableInfo, needed map[
 			count++
 		}
 	}
-	var iter storage.Iterator
-	if s.inTx {
-		iter = s.txNewIterator()
-	} else {
-		iter = s.newIterator()
-	}
-	defer iter.Close()
 	prefix := []byte(s.tableDataPrefix(table))
-	iter.Seek(prefix)
+	iter := s.newBorrowedRangeIterator(prefix, prefixSuccessor(prefix), false)
+	defer iter.Close()
 	var rows []map[string]Value
 	for n := 0; iter.Valid() && bytes.HasPrefix(iter.Key().UserKey, prefix); iter.Next() {
 		if n%128 == 0 {

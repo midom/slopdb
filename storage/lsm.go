@@ -290,6 +290,9 @@ func NewLSMTree(dir string, opt *Options) (*LSMTree, error) {
 	} else {
 		copied := *opt
 		opt = &copied
+		if opt.TargetFileSize == 0 {
+			opt.TargetFileSize = defaultTargetFileSize
+		}
 		if opt.BlockSize == 0 {
 			opt.BlockSize = 4096
 		}
@@ -318,7 +321,7 @@ func NewLSMTree(dir string, opt *Options) (*LSMTree, error) {
 			opt.MaxBackgroundJobs = 2
 		}
 	}
-	if opt.BlockCacheSize < 0 || opt.WriteBufferSize < 0 || opt.BlockSize < 0 || opt.BloomBitsKey < 0 || opt.MaxOpenFiles < 0 || opt.CompactionL0Trigger < 0 || opt.BaseLevelSize < 0 || opt.MaxBackgroundJobs < 0 {
+	if opt.BlockCacheSize < 0 || opt.WriteBufferSize < 0 || opt.BlockSize < 0 || opt.BloomBitsKey < 0 || opt.MaxOpenFiles < 0 || opt.CompactionL0Trigger < 0 || opt.BaseLevelSize < 0 || opt.TargetFileSize < 0 || opt.MaxBackgroundJobs < 0 {
 		return nil, fmt.Errorf("invalid negative storage option")
 	}
 	if opt.PageSize != 0 {
@@ -832,37 +835,6 @@ func (l *LSMTree) oldestSnapshotLocked() uint64 {
 	return oldest
 }
 
-func retainVersions(kvs []KeyValue, oldest uint64) []KeyValue {
-	out := kvs[:0]
-	var key []byte
-	var prev InternalKey
-	havePrev := false
-	below := false
-	for _, kv := range kvs {
-		if !bytes.Equal(key, kv.Key.UserKey) {
-			key = kv.Key.UserKey
-			below = false
-			havePrev = false
-		}
-		if havePrev && prev.SeqNum == kv.Key.SeqNum && prev.OpType == kv.Key.OpType {
-			continue
-		}
-		prev = kv.Key
-		havePrev = true
-		if kv.Key.OpType == kTypeRangeDelete {
-			out = append(out, kv)
-			continue
-		}
-		if kv.Key.SeqNum > oldest {
-			out = append(out, kv)
-		} else if !below {
-			out = append(out, kv)
-			below = true
-		}
-	}
-	return out
-}
-
 func (l *LSMTree) GetAt(key []byte, snapshot uint64) ([]byte, bool, error) {
 	value, found, _, err := l.readPoint(key, snapshot, false)
 	return value, found, err
@@ -1318,73 +1290,6 @@ func (l *LSMTree) installCompactionToLevelLocked(inputs, output []*FileMetaData,
 	return nil
 }
 
-func (l *LSMTree) writeTableLocked(kvs []KeyValue, level int) (*FileMetaData, error) {
-	if l.fileNum == 0 || l.fileNum == math.MaxUint64 {
-		return nil, ErrFileNumbersExhausted
-	}
-	options := *l.opt
-	options.PageSize = 0
-	options.BlockSize = int(l.PageSize())
-	compression, err := options.compressionType(level)
-	if err != nil {
-		return nil, err
-	}
-	options.CompressionType = compression
-	// The destination's codec is resolved; a standalone writer treats its output
-	// as L0, so remove the L0 override before constructing a compaction writer.
-	options.L0CompressionType = ""
-	num := l.fileNum
-	l.fileNum++
-	l.mu.Unlock()
-	meta, err := l.writeTable(kvs, &options, num)
-	l.mu.Lock()
-	if err != nil {
-		return nil, err
-	}
-	for _, kv := range kvs {
-		if kv.Key.SeqNum > l.tableSeq {
-			l.tableSeq = kv.Key.SeqNum
-		}
-	}
-	return meta, nil
-}
-
-func (l *LSMTree) writeTable(kvs []KeyValue, options *Options, num uint64) (*FileMetaData, error) {
-	path := filepath.Join(l.dir, fmt.Sprintf("%d.sst", num))
-	writer, err := NewSSTableWriter(path, options)
-	if err != nil {
-		return nil, err
-	}
-	for _, kv := range kvs {
-		if err = writer.Add(kv.Key, kv.Value); err != nil {
-			writer.Close()
-			os.Remove(path)
-			return nil, err
-		}
-	}
-	meta, err := writer.Finish()
-	closeErr := writer.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		os.Remove(path)
-		return nil, err
-	}
-	// The writer's metadata avoids data scans on both initial open and reopen.
-	// Every fetched data block still checks its CRC.
-	reader, err := openSSTable(path, l.tableCache.blocks, num)
-	if err != nil {
-		os.Remove(path)
-		return nil, err
-	}
-	l.tableCache.install(num, reader)
-	meta.Number = num
-	meta.AllowedSeeks = int32(l.opt.MaxSeekCompaction)
-	meta.populateFromReader(reader)
-	return &meta, nil
-}
-
 func (l *LSMTree) levelTotalSize(level int) int64 {
 	var total int64
 	l.mu.Lock()
@@ -1529,17 +1434,12 @@ func (l *LSMTree) flushMemTableSync() error {
 	imm := l.imm
 	oldest := l.oldestSnapshotLocked()
 	l.mu.Unlock()
-	iter := imm.NewIterator()
-	var kvs []KeyValue
-	for iter.Valid() {
-		kvs = append(kvs, KeyValue{Key: iter.Key(), Value: iter.Value()})
-		iter.Next()
-	}
-	iter.Close()
-	kvs = retainVersions(kvs, oldest)
+	meta, err := l.writeMemTable(imm, oldest)
 	l.mu.Lock()
-
-	if len(kvs) == 0 {
+	if err != nil {
+		return err
+	}
+	if meta == nil {
 		l.imm = nil
 		walNum := l.flushWALNum
 		l.flushWALNum = 0
@@ -1547,10 +1447,6 @@ func (l *LSMTree) flushMemTableSync() error {
 			return os.Remove(filepath.Join(l.dir, fmt.Sprintf("WAL-%d.log", walNum)))
 		}
 		return nil
-	}
-	meta, err := l.writeTableLocked(kvs, 0)
-	if err != nil {
-		return err
 	}
 	previous := l.levels[0]
 	l.levels[0] = append(append([]*FileMetaData(nil), previous...), meta)
@@ -2196,7 +2092,7 @@ type LSMStats struct {
 	Memtable, ImmutableMemtable                                                       MemTableStats
 	WriteBufferBytes, BlockCacheCapacityBytes                                         int64
 	MaxOpenFiles, MaxBackgroundJobs, CompactionL0Trigger                              int
-	BaseLevelBytes                                                                    int64
+	BaseLevelBytes, TargetFileBytes                                                   int64
 	BloomBitsPerKey                                                                   int
 	ParallelMemtableWrites, FlushPending, CompactionScheduled, Closed                 bool
 	ActiveCompactions, CompactingFiles                                                int

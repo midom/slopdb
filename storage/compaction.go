@@ -110,6 +110,7 @@ func (l *LSMTree) hasLowerOverlapLocked(destination int, inputs []*FileMetaData)
 func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level int, dropTombstones bool) (output []*FileMetaData, err error) {
 	var entries []*cacheEntry
 	var iterators []*SSTableIterator
+	var writer *tableOutput
 	defer func() {
 		for _, it := range iterators {
 			it.Close()
@@ -118,6 +119,9 @@ func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level i
 			l.tableCache.release(entry)
 		}
 		if err != nil {
+			if writer != nil {
+				writer.discard()
+			}
 			for _, f := range output {
 				l.tableCache.evict(f.Number)
 				os.Remove(filepath.Join(l.dir, fmt.Sprintf("%d.sst", f.Number)))
@@ -137,7 +141,7 @@ func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level i
 				olderRanges = append(olderRanges, rd)
 			}
 		}
-		it := entry.reader.newIterator(true, false, false)
+		it := entry.reader.newIterator(true, false, true)
 		iterators = append(iterators, it)
 		if e := it.Err(); e != nil {
 			return output, e
@@ -157,57 +161,39 @@ func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level i
 	heap.Init(&h)
 	// File size stays bounded even in large levels. Never split a user key's
 	// versions across files, so point and snapshot reads retain their ordering.
-	target := l.opt.BaseLevelSize * 1024 * 1024
-	var chunk []KeyValue
+	target := l.opt.TargetFileSize
 	var size int64
-	flush := func() error {
-		l.mu.Lock()
-		meta, e := l.writeTableLocked(chunk, level)
-		l.mu.Unlock()
-		if e != nil {
-			return e
+	finish := func() error {
+		meta, err := l.finishTableOutput(writer)
+		writer = nil
+		if err != nil {
+			return err
 		}
 		output = append(output, meta)
-		chunk = chunk[:0]
 		size = 0
 		return nil
 	}
-	var key []byte
-	var prevKey InternalKey
-	havePrev := false
-	below := false
+	var versions retainedVersions
 	for h.Len() > 0 {
 		it := h[0]
-		kv := KeyValue{Key: it.Key(), Value: it.Value()}
-		if !bytes.Equal(key, kv.Key.UserKey) {
-			if size >= target && len(chunk) > 0 {
-				if e := flush(); e != nil {
-					return output, e
-				}
+		key := it.Key()
+		if writer != nil && size >= target && versions.newUserKey(key.UserKey) {
+			if err := finish(); err != nil {
+				return output, err
 			}
-			key = kv.Key.UserKey
-			below = false
-			havePrev = false
 		}
-		duplicate := havePrev && prevKey.SeqNum == kv.Key.SeqNum && prevKey.OpType == kv.Key.OpType
-		if !duplicate {
-			prevKey = kv.Key
-			havePrev = true
-			if kv.Key.OpType == kTypeRangeDelete {
-				if !dropTombstones || kv.Key.SeqNum > oldest {
-					chunk = append(chunk, kv)
-					size += int64(len(kv.Key.UserKey) + len(kv.Value) + 48)
-				}
-			} else if kv.Key.SeqNum > oldest {
-				chunk = append(chunk, kv)
-				size += int64(len(kv.Key.UserKey) + len(kv.Value) + 48)
-			} else if !below {
-				below = true
-				if !rangeDeletedAt(kv.Key.UserKey, kv.Key.SeqNum) && (!dropTombstones || kv.Key.OpType != kTypeDelete) {
-					chunk = append(chunk, kv)
-					size += int64(len(kv.Key.UserKey) + len(kv.Value) + 48)
+		if versions.keep(key, oldest) && keepCompactionEntry(key, oldest, dropTombstones, rangeDeletedAt) {
+			if writer == nil {
+				writer, err = l.newTableOutput(level)
+				if err != nil {
+					return output, err
 				}
 			}
+			value := it.Value()
+			if err := writer.Add(key, value); err != nil {
+				return output, err
+			}
+			size += int64(len(key.UserKey)) + int64(len(value)) + 48
 		}
 		it.Next()
 		if e := it.Err(); e != nil {
@@ -220,12 +206,22 @@ func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level i
 			it.Close()
 		}
 	}
-	if len(chunk) > 0 {
-		if e := flush(); e != nil {
+	if writer != nil {
+		if e := finish(); e != nil {
 			return output, e
 		}
 	}
 	return output, nil
+}
+
+func keepCompactionEntry(key InternalKey, oldest uint64, dropTombstones bool, rangeDeletedAt func([]byte, uint64) bool) bool {
+	if key.SeqNum > oldest {
+		return true
+	}
+	if key.OpType == kTypeRangeDelete {
+		return !dropTombstones
+	}
+	return (!dropTombstones || key.OpType != kTypeDelete) && !rangeDeletedAt(key.UserKey, key.SeqNum)
 }
 
 // Manual full compaction merges every level in one pass. This includes existing

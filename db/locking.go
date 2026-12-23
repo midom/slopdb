@@ -1,6 +1,7 @@
 package db
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -70,9 +71,15 @@ var exclusiveLockEntries = sync.Pool{New: func() any { return new(lockEntry) }}
 type lockWait struct{ request sql.LockRequest }
 
 type queuedLock struct {
-	request sql.LockRequest
-	order   uint64
-	started time.Time
+	request           sql.LockRequest
+	owner             *sql.Schema
+	order             uint64
+	started           time.Time
+	key               string
+	position          *list.Element
+	exclusivePosition *list.Element
+	ready             chan struct{}
+	publication       bool
 }
 
 func (w *lockWait) Error() string { return "transaction lock is held by another transaction" }
@@ -91,8 +98,8 @@ type lockManager struct {
 	nextSessionID  atomic.Uint64
 	resources      map[string]*lockBucket
 	emptyResources map[string]*lockEntry
-	waiting        map[*sql.Schema]queuedLock
-	notifications  map[*sql.Schema]chan struct{}
+	waiting        map[*sql.Schema]*queuedLock
+	queues         map[string]*resourceWaiters
 }
 
 type ownerLocks struct {
@@ -113,7 +120,7 @@ type lockChange struct {
 }
 
 func emptyLockManager() *lockManager {
-	return &lockManager{resources: make(map[string]*lockBucket), emptyResources: make(map[string]*lockEntry), waiting: make(map[*sql.Schema]queuedLock), notifications: make(map[*sql.Schema]chan struct{})}
+	return &lockManager{resources: make(map[string]*lockBucket), emptyResources: make(map[string]*lockEntry), waiting: make(map[*sql.Schema]*queuedLock), queues: make(map[string]*resourceWaiters)}
 }
 func newLockManager() *lockManager {
 	m := emptyLockManager()
@@ -232,25 +239,70 @@ func (m *lockManager) blockers(owner *sql.Schema, request sql.LockRequest) []*sq
 		})
 	}
 	order := ^uint64(0)
-	if queued, ok := m.waiting[owner]; ok {
+	if queued := m.waiting[owner]; queued != nil {
 		order = queued.order
 	}
-	// Give earlier incompatible waiters priority, including pending catalog
-	// upgrades. This prevents an active stream of writers from starving them.
-	for other, queued := range m.waiting {
-		if other != owner && queued.order < order && queued.request.Resource == request.Resource &&
-			(queued.request.Exclusive || request.Exclusive) && sameValues(queued.request.Values, request.Values) {
-			owners = append(owners, other)
+	queue, compare := m.waitQueue(request)
+	if compare {
+		for other, q := range m.waiting {
+			if q.order < order && q.request.Resource == request.Resource &&
+				(q.request.Exclusive || request.Exclusive) && sameValues(q.request.Values, request.Values) {
+				owners = append(owners, other)
+			}
+		}
+	}
+	if queue != nil {
+		prior := &queue.waiters
+		if !request.Exclusive {
+			prior = &queue.exclusive
+		}
+		for pos := prior.Front(); pos != nil; pos = pos.Next() {
+			q := pos.Value.(*queuedLock)
+			if q.order >= order {
+				break
+			}
+			owners = append(owners, q.owner)
 		}
 	}
 	return owners
 }
+
+// Unlike the diagnostic wait graph, ordinary acquisition only needs to know
+// whether an incompatible owner or an earlier waiter exists.
+func (m *lockManager) ownershipBlocks(entry *lockEntry, owner *sql.Schema, request sql.LockRequest) bool {
+	if entry != nil {
+		if entry.exclusiveOwner != nil && entry.exclusiveOwner != owner {
+			return true
+		}
+		if request.Exclusive {
+			n := len(entry.owners)
+			if _, held := entry.owners[owner]; held {
+				n--
+			}
+			if n > 0 {
+				return true
+			}
+		}
+	}
+	return m.pointCatalogBlocked(request)
+}
+
+func (m *lockManager) blocked(owner *sql.Schema, request sql.LockRequest) bool {
+	entry := m.entry(request)
+	if entry != nil {
+		if mode, held := entry.ownerMode(owner); held && (mode || !request.Exclusive) {
+			return false
+		}
+	}
+	return m.ownershipBlocks(entry, owner, request) || m.earlierWaiter(owner, request)
+}
+
 func (m *lockManager) acquireLocked(owner *sql.Schema, request sql.LockRequest) (*lockEntry, bool, bool, error) {
 	if request.Resource == "catalog" && request.Exclusive && m.root != nil {
 		m.root.pointCatalog.pending.Store(true)
 		defer m.refreshPointCatalogPendingLocked()
 	}
-	if len(m.blockers(owner, request)) > 0 || m.pointCatalogBlocked(request) {
+	if m.blocked(owner, request) {
 		if request.Wait != sql.LockWait {
 			return nil, false, false, ErrLockNotAvailable
 		}
@@ -281,10 +333,14 @@ func (m *lockManager) acquireLocked(owner *sql.Schema, request sql.LockRequest) 
 	}
 	previous, held := entry.ownerMode(owner)
 	entry.setOwner(owner, previous || request.Exclusive)
+	if !held || !previous && request.Exclusive {
+		m.notifyPublicationWaiters(request)
+	}
 	return entry, held, previous, nil
 }
 
 func (m *lockManager) restoreEntryLocked(owner *sql.Schema, entry *lockEntry, held, exclusive bool) {
+	wasExclusive := entry.exclusiveOwner == owner
 	if held {
 		entry.setOwner(owner, exclusive)
 	} else {
@@ -304,7 +360,8 @@ func (m *lockManager) restoreEntryLocked(owner *sql.Schema, entry *lockEntry, he
 			}
 		}
 	}
-	m.notifyResource(entry.request)
+	m.notifyResource(entry.request, !wasExclusive)
+	m.notifyPublicationWaiters(entry.request)
 	if entry.request.Resource == "catalog" {
 		m.refreshPointCatalogPendingLocked()
 	}
@@ -355,25 +412,6 @@ func (state *ownerLocks) record(entry *lockEntry, shard int, held, previous, exc
 		if previous || exclusive {
 			state.catalogMode = 2
 		}
-	}
-}
-
-func (m *lockManager) notifyResource(request sql.LockRequest) {
-	for owner, queued := range m.waiting {
-		if queued.request.Resource == request.Resource && sameValues(queued.request.Values, request.Values) {
-			if ch := m.notifications[owner]; ch != nil {
-				close(ch)
-				delete(m.notifications, owner)
-			}
-		}
-	}
-}
-func (m *lockManager) removeWaiting(owner *sql.Schema) {
-	if q, ok := m.waiting[owner]; ok {
-		delete(m.waiting, owner)
-		m.refreshPointCatalogPendingLocked()
-		delete(m.notifications, owner)
-		m.notifyResource(q.request)
 	}
 }
 
@@ -471,7 +509,7 @@ func (m *lockManager) acquireAll(owner *sql.Schema, requests []sql.LockRequest) 
 	}
 	for _, r := range requests {
 		shard := m.shards[m.shardIndex(r.Resource)]
-		if len(shard.blockers(owner, r)) > 0 || shard.pointCatalogBlocked(r) {
+		if shard.blocked(owner, r) {
 			if r.Wait != sql.LockWait {
 				return ErrLockNotAvailable
 			}
@@ -572,16 +610,16 @@ func (db *Database) waitForLockPolicy(ctx context.Context, owner *sql.Schema, re
 	// lock order, including fairness ordering while a waiter enters or leaves.
 	root.graphMu.Lock()
 	shard.mu.Lock()
-	queued := queuedLock{request: request, order: root.order.Add(1), started: time.Now()}
+	queued := &queuedLock{owner: owner, request: request, order: root.order.Add(1), started: time.Now(),
+		ready: make(chan struct{}, 1), publication: abortAfter != nil}
 	root.waiting[owner] = queued
-	shard.waiting[owner] = queued
-	shard.refreshPointCatalogPendingLocked()
+	shard.enqueueWaiter(owner, queued)
 	shard.mu.Unlock()
 	root.graphMu.Unlock()
 	defer func() {
 		root.graphMu.Lock()
 		shard.mu.Lock()
-		shard.removeWaiting(owner)
+		shard.removeWaiting(owner, result == nil)
 		delete(root.waiting, owner)
 		shard.mu.Unlock()
 		root.graphMu.Unlock()
@@ -592,6 +630,12 @@ func (db *Database) waitForLockPolicy(ctx context.Context, owner *sql.Schema, re
 		abortTimer = time.NewTimer(*abortAfter)
 		abortTimeout = abortTimer.C
 		defer abortTimer.Stop()
+	}
+	var timeout <-chan time.Time
+	if !deadline.IsZero() {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		timeout = timer.C
 	}
 	abortDue := false
 	var processedVictims map[transactionVictimID]bool
@@ -621,7 +665,7 @@ func (db *Database) waitForLockPolicy(ctx context.Context, owner *sql.Schema, re
 			state.mu.Unlock()
 			return errors.New("database closed")
 		}
-		if len(shard.blockers(owner, request)) == 0 && !shard.pointCatalogBlocked(request) {
+		if !shard.blocked(owner, request) {
 			entry, held, previous, err := shard.acquireLocked(owner, request)
 			if err == nil {
 				state.record(entry, root.shardIndex(request.Resource), held, previous, request.Exclusive)
@@ -648,22 +692,14 @@ func (db *Database) waitForLockPolicy(ctx context.Context, owner *sql.Schema, re
 			}
 			continue
 		}
-		ch := make(chan struct{})
-		shard.notifications[owner] = ch
 		shard.mu.Unlock()
 		state.mu.Unlock()
 		if db.opt.DeadlockDetection && root.deadlocked(owner) {
 			return ErrDeadlock
 		}
-		var timer *time.Timer
-		var timeout <-chan time.Time
-		if !deadline.IsZero() {
-			timer = time.NewTimer(time.Until(deadline))
-			timeout = timer.C
-		}
 		var err error
 		select {
-		case <-ch:
+		case <-queued.ready:
 		case <-ctx.Done():
 			err = ctx.Err()
 		case <-timeout:
@@ -671,9 +707,6 @@ func (db *Database) waitForLockPolicy(ctx context.Context, owner *sql.Schema, re
 		case <-abortTimeout:
 			abortDue = true
 			abortTimeout = nil
-		}
-		if timer != nil {
-			timer.Stop()
 		}
 		if err != nil {
 			return err

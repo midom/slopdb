@@ -1,7 +1,6 @@
 package sql
 
 import (
-	"bytes"
 	"fmt"
 	"maps"
 	"slices"
@@ -692,21 +691,8 @@ func (s *Schema) alterIndex(a *AlterTableStmt) error {
 		idx.FulltextVersion = fulltextVersionForIndex(idx)
 	}
 	prefix := []byte(idx.storagePrefix())
-	it := s.newIteratorSeek(prefix)
-	var keys [][]byte
-	for it.Valid() && bytes.HasPrefix(it.Key().UserKey, prefix) {
-		keys = append(keys, append([]byte(nil), it.Key().UserKey...))
-		it.Next()
-	}
-	err := storage.IteratorError(it)
-	it.Close()
-	if err != nil {
+	if err := s.removeRange(prefix, prefixSuccessor(prefix)); err != nil {
 		return err
-	}
-	for _, key := range keys {
-		if err = s.remove(key); err != nil {
-			return err
-		}
 	}
 	info := s.tables[idx.Table]
 	entries, err := s.matchingDMLRows(info.Name, info, nil, -1, 0)

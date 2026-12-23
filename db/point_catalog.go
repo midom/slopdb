@@ -49,7 +49,7 @@ func (m *lockManager) releasePointCatalogCounter(state *ownerLocks) {
 		shard := m.shards[0]
 		shard.mu.Lock()
 		if !shard.pointCatalogBlocked(sql.LockRequest{Resource: "catalog", Exclusive: true}) {
-			shard.notifyResource(sql.LockRequest{Resource: "catalog"})
+			shard.notifyResource(sql.LockRequest{Resource: "catalog"}, false)
 		}
 		shard.mu.Unlock()
 	}
@@ -64,11 +64,8 @@ func (m *lockManager) refreshPointCatalogPendingLocked() {
 	if entry := m.entry(sql.LockRequest{Resource: "catalog"}); entry != nil && entry.exclusiveOwner != nil {
 		pending = true
 	}
-	for _, queued := range m.waiting {
-		if queued.request.Resource == "catalog" && queued.request.Exclusive {
-			pending = true
-			break
-		}
+	if queue, _ := m.waitQueue(sql.LockRequest{Resource: "catalog"}); queue != nil && queue.exclusive.Len() != 0 {
+		pending = true
 	}
 	m.root.pointCatalog.pending.Store(pending)
 }

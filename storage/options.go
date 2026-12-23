@@ -59,6 +59,7 @@ type Options struct {
 	VerifyIndexesOnOpen  bool             // diagnostic: scan rows, validate indexed types and reconcile indexes on every open
 	MaxOpenFiles         int              // SSTable LRU capacity (default 500); active read views/iterators pin additional readers
 	CompactionL0Trigger  int              // number of L0 files to trigger compaction (default 4)
+	TargetFileSize       int64            // uncompressed compaction output target in bytes (default 64 MiB)
 	BaseLevelSize        int64            // base level size in MB for L1 (default 10)
 	MaxSeekCompaction    int              // seek compaction allowed_seeks threshold (default 100)
 	MaxBackgroundJobs    int              // max disjoint background compactions (default 2); one immutable memtable flush runs separately
@@ -112,6 +113,8 @@ func validateCompressionType(codec CompressionType) error {
 	}
 }
 
+const defaultTargetFileSize = 64 << 20
+
 func DefaultOptions() *Options {
 	return &Options{
 		MaxCTEIterations:    100000,
@@ -126,6 +129,7 @@ func DefaultOptions() *Options {
 		BlockCacheMemory:    BlockCacheMmap,
 		CompactionL0Trigger: 4,
 		BaseLevelSize:       10,
+		TargetFileSize:      defaultTargetFileSize,
 		MaxSeekCompaction:   100,
 		MaxBackgroundJobs:   2,
 		SyncOnClose:         true,

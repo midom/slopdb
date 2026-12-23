@@ -133,9 +133,9 @@ func TestDeadlockDetectionIgnoresUnrelatedShard(t *testing.T) {
 		m.graphMu.Lock()
 		shard := m.shards[m.shardIndex(r.Resource)]
 		shard.mu.Lock()
-		q := queuedLock{request: r, order: m.order.Add(1)}
+		q := &queuedLock{owner: owner, request: r, order: m.order.Add(1)}
 		m.waiting[owner] = q
-		shard.waiting[owner] = q
+		shard.enqueueWaiter(owner, q)
 		shard.mu.Unlock()
 		m.graphMu.Unlock()
 	}
