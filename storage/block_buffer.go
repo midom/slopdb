@@ -2,38 +2,61 @@ package storage
 
 import (
 	"encoding/binary"
+	"fmt"
+	"math/bits"
 	"sync"
 )
 
 const pooledBlockReadBytes = 8 << 10
 const pooledLZ4DecodeBytes = 64 << 10
-
-// Encoded input and private decode output use separate bounded pools. Cache
-// admission copies output to owned heap storage or an arena before returning
-// scratch; bypassed reads keep output until their private reader releases it. Large blocks can
-// use an owned Go buffer. Pools own no external resources and may be collected.
-type blockReadBuffer [pooledBlockReadBytes]byte
+const maxIteratorBlockScratch = 512 << 10
 
 type blockDecodeBuffer []byte
 
-var blockReadBuffers = sync.Pool{New: func() any { return new(blockReadBuffer) }}
-var blockDecodeBuffers = sync.Pool{New: func() any { return newBlockDecodeBuffer(pooledBlockReadBytes) }}
-var lz4DecodeBuffers = sync.Pool{New: func() any { return newBlockDecodeBuffer(pooledLZ4DecodeBytes) }}
+// Cache misses and decoders share size classes, with distinct buffers borrowed
+// for encoded input and output. Cache admission copies pooled data before reuse.
+var blockBufferPools = [...]sync.Pool{
+	{New: func() any { return newBlockDecodeBuffer(8 << 10) }},
+	{New: func() any { return newBlockDecodeBuffer(16 << 10) }},
+	{New: func() any { return newBlockDecodeBuffer(32 << 10) }},
+	{New: func() any { return newBlockDecodeBuffer(64 << 10) }},
+	{New: func() any { return newBlockDecodeBuffer(128 << 10) }},
+	{New: func() any { return newBlockDecodeBuffer(256 << 10) }},
+}
 
 func newBlockDecodeBuffer(size int) *blockDecodeBuffer {
 	buffer := make(blockDecodeBuffer, size)
 	return &buffer
 }
 
-func putBlockDecodeBuffer(buffer *blockDecodeBuffer) {
-	if len(*buffer) == pooledLZ4DecodeBytes {
-		lz4DecodeBuffers.Put(buffer)
-	} else {
-		blockDecodeBuffers.Put(buffer)
-	}
+func blockBufferClass(size uint64) int {
+	return max(0, bits.Len64(size-1)-13)
 }
 
-func (r *SSTableReader) readBlockBytes(offset, size uint64) ([]byte, *blockDecodeBuffer, error) {
+func borrowBlockBuffer(size uint64) *blockDecodeBuffer {
+	if size == 0 || size > 256<<10 {
+		return nil
+	}
+	return blockBufferPools[blockBufferClass(size)].Get().(*blockDecodeBuffer)
+}
+
+func putBlockDecodeBuffer(buffer *blockDecodeBuffer) {
+	blockBufferPools[blockBufferClass(uint64(len(*buffer)))].Put(buffer)
+}
+
+type blockReadScratch struct {
+	raw, decoded []byte
+}
+
+func growBlockScratch(buffer []byte, size int) []byte {
+	if cap(buffer) < size {
+		capacity := min(maxIteratorBlockScratch, max(size, 2*cap(buffer)))
+		return make([]byte, size, capacity)
+	}
+	return buffer[:size]
+}
+
+func (r *SSTableReader) readBlockBytes(offset, size uint64, scratch *blockReadScratch) ([]byte, *blockDecodeBuffer, error) {
 	var counters *blockCacheShard
 	if r.blocks != nil {
 		counters = r.blocks.shard(blockCacheKey{table: r.cacheID, offset: offset})
@@ -45,68 +68,81 @@ func (r *SSTableReader) readBlockBytes(offset, size uint64) ([]byte, *blockDecod
 			counters.readErrors.Add(1)
 		}
 	}()
-	compressed := r.hasCompressedBlocks.Load()
-	var scratch *blockReadBuffer
+	if size < 5 || offset > r.fileSize || size > r.fileSize-offset || size > uint64(^uint(0)>>1) {
+		return nil, nil, fmt.Errorf("invalid block handle")
+	}
+
+	var input *blockDecodeBuffer
 	var data []byte
-	if size <= pooledBlockReadBytes {
-		scratch = blockReadBuffers.Get().(*blockReadBuffer)
-		defer blockReadBuffers.Put(scratch)
-		data = scratch[:size]
+	if scratch != nil && size <= maxIteratorBlockScratch {
+		scratch.raw = growBlockScratch(scratch.raw, int(size))
+		data = scratch.raw
+	} else if input = borrowBlockBuffer(size); input != nil {
+		data = (*input)[:size]
+		defer func() {
+			if input != nil {
+				putBlockDecodeBuffer(input)
+			}
+		}()
 	} else {
 		data = make([]byte, size)
 	}
-	n, readErr := r.file.ReadAt(data, int64(offset))
+	n, err := r.file.ReadAt(data, int64(offset))
 	if counters != nil {
 		counters.readBytes.Add(int64(n))
 	}
-	if readErr != nil {
-		return nil, nil, readErr
-	}
-	var decoded *blockDecodeBuffer
-	var destination []byte
-	// Derive LZ4 scratch size from the decoded length, since a small stored
-	// block can expand past the ordinary pool. Only borrow up to one 64 KiB
-	// buffer on this unverified hint; the decoder validates CRC and lengths.
-	if len(data) >= 5 && data[len(data)-1] == kLZ4BlockCompression {
-		rawSize, _ := binary.Uvarint(data[:len(data)-5])
-		switch {
-		case rawSize <= pooledBlockReadBytes:
-			decoded = blockDecodeBuffers.Get().(*blockDecodeBuffer)
-		case rawSize <= pooledLZ4DecodeBytes:
-			decoded = lz4DecodeBuffers.Get().(*blockDecodeBuffer)
-		}
-	} else if size <= pooledBlockReadBytes {
-		decoded = blockDecodeBuffers.Get().(*blockDecodeBuffer)
-	}
-	if decoded != nil {
-		destination = *decoded
-	}
-	block, err := r.readRawBlockInto(data, destination)
 	if err != nil {
-		if decoded != nil {
-			putBlockDecodeBuffer(decoded)
-		}
 		return nil, nil, err
 	}
-	if decoded != nil && (len(block) == 0 || &block[0] != &(*decoded)[0]) {
-		putBlockDecodeBuffer(decoded)
-		decoded = nil
+	tag := data[len(data)-1]
+	var output *blockDecodeBuffer
+	var destination []byte
+	if tag != kNoCompression {
+		hint := uint64(pooledBlockReadBytes)
+		switch tag {
+		case kLZ4BlockCompression:
+			hint, _ = binary.Uvarint(data[:len(data)-5])
+		case kLZ4Compression:
+			hint = pooledLZ4DecodeBytes
+		}
+		if scratch != nil {
+			destination = scratch.decoded
+			if hint > uint64(cap(destination)) && hint <= maxIteratorBlockScratch {
+				destination = growBlockScratch(destination, int(hint))
+			}
+		} else {
+			output = borrowBlockBuffer(hint)
+			if output != nil {
+				destination = *output
+			}
+		}
 	}
-	if data[len(data)-1] != kNoCompression {
+	block, err := r.readRawBlockInto(data, destination)
+	if output != nil && (len(block) == 0 || &block[0] != &(*output)[0]) {
+		putBlockDecodeBuffer(output)
+		output = nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if tag == kNoCompression {
+		// Plain blocks alias their encoded input. Transfer the pool lease to
+		// the reader instead of copying the page or returning it early.
+		output, input = input, nil
+	} else {
 		if counters != nil {
 			counters.decompressedBlocks.Add(1)
 		}
-		if !compressed {
+		if !r.hasCompressedBlocks.Load() {
 			r.hasCompressedBlocks.Store(true)
 		}
-	} else if scratch != nil && decoded == nil {
-		// A compressed SSTable can also contain raw pages. Detach their data
-		// before returning scratch so readers/cached blocks retain ownership.
-		block = append([]byte(nil), block...)
+		if scratch != nil && cap(block) <= maxIteratorBlockScratch {
+			scratch.decoded = block[:0]
+		}
 	}
 	success = true
 	if counters != nil {
 		counters.decodedBytes.Add(int64(len(block)))
 	}
-	return block, decoded, nil
+	return block, output, nil
 }

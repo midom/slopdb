@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sync"
 	"sync/atomic"
 
 	"slopdb/sql"
@@ -272,6 +273,21 @@ func (s *Session) execPreparedInto(ctx context.Context, stmt *Stmt, options Exec
 	return s.execParsedInto(ctx, b.Statements(), cancel, bound, lockTimeout, dst)
 }
 
+// One invocation owns this conversion buffer until Bind copies its values
+// into private literal cells. Clear it before reuse to release input BLOBs.
+const maxPooledBindValues = 512
+
+var preparedBindValuePools = [...]sync.Pool{
+	{New: func() any { return newPreparedBindValues(32) }},
+	{New: func() any { return newPreparedBindValues(128) }},
+	{New: func() any { return newPreparedBindValues(maxPooledBindValues) }},
+}
+
+func newPreparedBindValues(size int) *[]sql.Value {
+	values := make([]sql.Value, size)
+	return &values
+}
+
 func (s *Stmt) bind(database *Database, session *Session, bound bool, args []any) (*sql.BoundQuery, error) {
 	if s == nil {
 		return nil, errors.New("nil prepared statement")
@@ -293,9 +309,23 @@ func (s *Stmt) bind(database *Database, session *Session, bound bool, args []any
 	}
 	var local [8]sql.Value
 	var values []sql.Value
-	if len(args) <= len(local) {
+	switch {
+	case len(args) <= len(local):
 		values = local[:len(args)]
-	} else {
+	case len(args) <= maxPooledBindValues:
+		pool := &preparedBindValuePools[0]
+		if len(args) > 128 {
+			pool = &preparedBindValuePools[2]
+		} else if len(args) > 32 {
+			pool = &preparedBindValuePools[1]
+		}
+		buffer := pool.Get().(*[]sql.Value)
+		values = (*buffer)[:len(args)]
+		defer func() {
+			clear(values)
+			pool.Put(buffer)
+		}()
+	default:
 		values = make([]sql.Value, len(args))
 	}
 	for i, arg := range args {

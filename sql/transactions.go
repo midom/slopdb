@@ -451,8 +451,17 @@ func (s *Schema) endTransaction() {
 	}
 	s.inTx = false
 	s.postgresTransactionTime = time.Time{}
-	s.txWrites = nil
-	s.txLatest = nil
+	// Retain write-set metadata for repeated small batches. Never keep the
+	// old row values alive through this scratch or retain a jumbo write set.
+	const maxRetainedTxWrites = 4096
+	if cap(s.txWrites) <= maxRetainedTxWrites {
+		clear(s.txWrites)
+		s.txWrites = s.txWrites[:0]
+		clear(s.txLatest)
+	} else {
+		s.txWrites = nil
+		s.txLatest = nil
+	}
 	s.txKeys = txKeys{}
 	s.txState = nil
 	s.txTemporary = nil

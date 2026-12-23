@@ -98,6 +98,7 @@ type BlockReader struct {
 	arena        *blockArena
 	arenaOffset  int
 	decodeBuffer *blockDecodeBuffer // private transient decode; never shared in cache
+	borrowedData bool               // iterator scratch, valid until its next block read
 	pooled       bool
 }
 

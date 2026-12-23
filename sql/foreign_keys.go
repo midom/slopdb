@@ -129,6 +129,11 @@ func foreignValues(columns []string, row map[string]Value) ([]Value, bool) {
 	return values, true
 }
 
+func (s *Schema) decodeForeignRow(table string, data []byte) map[string]Value {
+	columns := s.lookups().foreignProjection[table]
+	return decodeTupleProjection(data, columns, min(4, len(columns)))
+}
+
 func (s *Schema) checkForeignRow(table string, row map[string]Value) error {
 	for _, fk := range s.lookups().foreign[table] {
 		if s.foreignKeyDeferred(table, fk) {
@@ -166,7 +171,7 @@ func (s *Schema) checkForeignRow(table string, row map[string]Value) error {
 			if !found {
 				return fmt.Errorf("FOREIGN KEY constraint failed: %s -> %s", table, parent.Name)
 			}
-			match, err := s.evalCondition(where, decodeRow(data, parent))
+			match, err := s.evalCondition(where, s.decodeForeignRow(parent.Name, data))
 			if err != nil {
 				return err
 			}
@@ -192,7 +197,7 @@ func (s *Schema) checkForeignRow(table string, row map[string]Value) error {
 			if !found {
 				return ErrStatementRetry
 			}
-			match, err := s.evalCondition(where, decodeRow(data, parent))
+			match, err := s.evalCondition(where, s.decodeForeignRow(parent.Name, data))
 			if err != nil {
 				return err
 			}
@@ -225,18 +230,18 @@ func (s *Schema) checkStatementForeignKeys(pos int) error {
 			return err
 		}
 		w := s.txWrites[i]
+		table, info := s.rowTable(w.key)
+		if info == nil || len(lookup.foreignProjection[table]) == 0 {
+			continue
+		}
 		name := string(w.key)
 		if checked[name] {
 			continue
 		}
 		checked[name] = true
-		table, info := s.rowTable(w.key)
-		if info == nil {
-			continue
-		}
 		latest := s.txWrites[s.txLatest[name]]
-		if !latest.del {
-			if err := s.checkForeignRow(table, decodeRow(latest.value, info)); err != nil {
+		if !latest.del && len(lookup.foreign[table]) != 0 {
+			if err := s.checkForeignRow(table, s.decodeForeignRow(table, latest.value)); err != nil {
 				return err
 			}
 		}
@@ -263,10 +268,10 @@ func (s *Schema) checkStatementForeignKeys(pos int) error {
 		if old == nil {
 			continue
 		}
-		oldRow := decodeRow(old, info)
+		oldRow := s.decodeForeignRow(table, old)
 		var newRow map[string]Value
 		if !latest.del {
-			newRow = decodeRow(latest.value, info)
+			newRow = s.decodeForeignRow(table, latest.value)
 		}
 		for _, ref := range lookup.references[table] {
 			columns := ref.key.RefColumns
@@ -295,7 +300,7 @@ func (s *Schema) checkStatementForeignKeys(pos int) error {
 				return err
 			}
 			for _, entry := range entries {
-				if err := s.checkForeignRow(ref.table, decodeRow(entry.Value, s.tables[ref.table])); err != nil {
+				if err := s.checkForeignRow(ref.table, s.decodeForeignRow(ref.table, entry.Value)); err != nil {
 					return err
 				}
 			}

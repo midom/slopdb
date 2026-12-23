@@ -487,7 +487,7 @@ func (s *Schema) AlterTable(a *AlterTableStmt) error {
 			}
 		}
 		keys[i] = key
-		if err = s.write(key, encodeRow(row, info)); err != nil {
+		if err = s.writeOwnedValue(key, encodeRow(row, info)); err != nil {
 			return err
 		}
 		if err = s.updateIndexes(info.Name, info, row, key, true); err != nil {

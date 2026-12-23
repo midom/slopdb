@@ -333,3 +333,92 @@ func BenchmarkSSTableLZ4BlockWriteRead(b *testing.B) {
 		}
 	})
 }
+
+func TestSSTableIteratorReusesLargeReadBuffers(t *testing.T) {
+	options := DefaultOptions()
+	options.CompressionType = LZ4Compression
+	options.BlockSize = 1 << 20
+	path := filepath.Join(t.TempDir(), "scratch.sst")
+	writer, err := NewSSTableWriter(path, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	values := [][]byte{make([]byte, 160<<10), make([]byte, 144<<10), make([]byte, 600<<10)}
+	rng := rand.New(rand.NewSource(851))
+	for i := range values {
+		entropy := 48 << 10
+		if i == 2 {
+			entropy = len(values[i])
+		}
+		_, _ = rng.Read(values[i][:entropy])
+		if err = writer.Add(InternalKey{UserKey: []byte{byte('a' + i)}, SeqNum: 1, OpType: kTypeValue}, values[i]); err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			writeLegacyLZ4TestBlock(t, writer)
+		} else if err = writer.flushBlock(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = writer.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if err = writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenSSTable(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	it := reader.newIterator(true, false, true)
+	defer it.Close()
+	saved := it.Value()
+	first, second := writer.dataBlocks[0], writer.dataBlocks[1]
+	if first.Size <= 32<<10 || second.Size <= 32<<10 {
+		t.Fatal("expected large encoded blocks in both formats")
+	}
+	it.Next()
+	if !it.Valid() || !bytes.Equal(it.Value(), values[1]) {
+		t.Fatalf("legacy block: %v", it.Err())
+	}
+	if len(it.scratch.raw) == 0 || cap(it.scratch.decoded) < len(values[0]) {
+		t.Fatal("large scratch buffers were not retained")
+	}
+	var scratch blockReadScratch
+	read := func() {
+		for _, handle := range []BlockHandle{first, second} {
+			block, lease, err := reader.readBlockBytes(handle.Offset, handle.Size, &scratch)
+			if err != nil || lease != nil || len(block) <= 128<<10 {
+				t.Fatalf("read: size %d, leased %v, %v", len(block), lease != nil, err)
+			}
+		}
+	}
+	// A legacy frame can allocate small Reader/Buffer wrappers, but both
+	// formats must reuse the actual large data slices.
+	read()
+	input, output := &scratch.raw[0], &scratch.decoded[:1][0]
+	read()
+	if &scratch.raw[0] != input || &scratch.decoded[:1][0] != output {
+		t.Fatal("reading large blocks allocated new backing buffers")
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		block, lease, err := reader.readBlockBytes(first.Offset, first.Size, &scratch)
+		if err != nil || lease != nil || len(block) <= 128<<10 {
+			t.Fatal("raw LZ4 block read failed", err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warmed raw LZ4 read allocated %g times", allocs)
+	}
+	it.SeekToLast()
+	if !it.Valid() || !bytes.Equal(it.Value(), values[2]) {
+		t.Fatalf("outlier block: %v", it.Err())
+	}
+	if cap(it.scratch.raw) > maxIteratorBlockScratch || cap(it.scratch.decoded) > maxIteratorBlockScratch {
+		t.Fatal("iterator retained outlier")
+	}
+	if !bytes.Equal(saved, values[0]) {
+		t.Fatal("iterator reused caller-owned Value bytes")
+	}
+}

@@ -2104,8 +2104,6 @@ func (s *Schema) BeginWithOptions(stmt *BeginStmt) error {
 	if s.postgresTransactionTime.IsZero() {
 		s.postgresTransactionTime = time.Now().UTC()
 	}
-	s.txWrites = nil
-	s.txLatest = nil
 	s.txKeys = txKeys{}
 	s.savepoints = nil
 	s.txRowVersions = make(map[string]uint64)
@@ -2414,11 +2412,24 @@ func (s *Schema) ExecuteStatement(run func() error) error {
 }
 func (s *Schema) StatementChanges() int64 { return s.statementChanges }
 func (s *Schema) write(key, value []byte) error {
+	return s.writeValue(key, value, false)
+}
+
+// The caller relinquishes value. Transaction history may retain it until a
+// rollback or commit, so this is only for newly encoded, private buffers.
+func (s *Schema) writeOwnedValue(key, value []byte) error {
+	return s.writeValue(key, value, true)
+}
+
+func (s *Schema) writeValue(key, value []byte, owned bool) error {
 	if s.temporary != nil && s.temporary.building && len(key) > 0 && key[0] == 0 {
 		return nil
 	}
 	if s.inTx {
-		s.txPut(key, value)
+		if !owned {
+			value = copyBytes(value)
+		}
+		s.txAppend(key, value, false)
 		return nil
 	}
 	if s.temporaryKey(key) {
@@ -2478,10 +2489,11 @@ func (s *Schema) txAppend(key, value []byte, deleted bool) {
 		s.txKeys.add(name)
 	}
 	s.txLatest[name] = len(s.txWrites)
-	s.txWrites = append(s.txWrites, txWrite{key: ownedKey, value: copyBytes(value), del: deleted, previous: prev})
+	s.txWrites = append(s.txWrites, txWrite{key: ownedKey, value: value, del: deleted, previous: prev})
 }
-func (s *Schema) txPut(key, value []byte) { s.txAppend(key, value, false) }
-func (s *Schema) txDelete(key []byte)     { s.txAppend(key, nil, true) }
+func (s *Schema) txPut(key, value []byte)           { s.txAppend(key, copyBytes(value), false) }
+func (s *Schema) txPutOwnedValue(key, value []byte) { s.txAppend(key, value, false) }
+func (s *Schema) txDelete(key []byte)               { s.txAppend(key, nil, true) }
 
 // Undo only the discarded suffix; savepoints and failed statements restore
 // prior values without rebuilding or scanning the transaction's write set.
@@ -3819,13 +3831,8 @@ func (s *Schema) Insert(stmt *InsertStmt) (int64, *ResultSet, error) {
 			return 0, nil, constraintErr
 		}
 
-		data := encodeRow(row, info)
-		if s.inTx {
-			s.txPut(key, data)
-		} else {
-			if err := s.write(key, data); err != nil {
-				return 0, nil, err
-			}
+		if err := s.writeOwnedValue(key, encodeRow(row, info)); err != nil {
+			return 0, nil, err
 		}
 
 		if pkCol != nil && pkCol.AutoIncrement {
@@ -4416,13 +4423,8 @@ func (s *Schema) insertFromSelect(stmt *InsertStmt, info *TableInfo) (int64, *Re
 			return 0, nil, constraintErr
 		}
 
-		data := encodeRow(row, info)
-		if s.inTx {
-			s.txPut(key, data)
-		} else {
-			if err := s.write(key, data); err != nil {
-				return 0, nil, err
-			}
+		if err := s.writeOwnedValue(key, encodeRow(row, info)); err != nil {
+			return 0, nil, err
 		}
 
 		if pkCol != nil && pkCol.AutoIncrement {
@@ -6287,7 +6289,7 @@ func (s *Schema) applyRowUpdate(table string, info *TableInfo, oldKey []byte, or
 			return nil, err
 		}
 	}
-	if err := s.write(key, encodeRow(row, info)); err != nil {
+	if err := s.writeOwnedValue(key, encodeRow(row, info)); err != nil {
 		return nil, err
 	}
 	if len(info.PKColumns) == 1 && !bytes.Equal(key, oldKey) {
@@ -7926,10 +7928,24 @@ const (
 )
 
 func encodeRow(row map[string]Value, info *TableInfo) []byte {
-	buf := make([]byte, 0, len(info.Columns)*9)
+	return encodeRowInto(nil, row, info)
+}
+
+func encodeRowInto(buf []byte, row map[string]Value, info *TableInfo) []byte {
+	size := len(info.Columns) * 9
 	for _, col := range info.Columns {
 		v := row[col.Name]
-		buf = appendValue(buf, v)
+		// Reserve variable-width payloads up front so multiple large fields
+		// are encoded into a single allocation.
+		size += len(v.Text) + len(v.Blob)
+	}
+	if cap(buf) < size {
+		buf = make([]byte, 0, size)
+	} else {
+		buf = buf[:0]
+	}
+	for _, col := range info.Columns {
+		buf = appendValue(buf, row[col.Name])
 	}
 	return buf
 }

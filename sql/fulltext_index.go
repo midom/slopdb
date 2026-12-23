@@ -52,74 +52,89 @@ func fulltextPostingPrefix(idx *IndexInfo, word string) []byte {
 // (or hidden) row key. Positions include short/stop words so phrase boundaries
 // remain exact. Document markers make corpus statistics independent of rows.
 func (s *Schema) fulltextIndexMutations(idx *IndexInfo, row map[string]Value, key []byte, remove bool) ([]storage.Mutation, error) {
+	var mutations []storage.Mutation
+	err := s.writeFulltextMutations(idx, row, key, remove, func(capacity int) {
+		mutations = make([]storage.Mutation, 0, capacity)
+	}, func(mutation storage.Mutation) error {
+		mutations = append(mutations, mutation)
+		return nil
+	})
+	return mutations, err
+}
+
+func (s *Schema) writeFulltextMutations(idx *IndexInfo, row map[string]Value, key []byte, remove bool, reserve func(int), emit func(storage.Mutation) error) error {
 	analysis, err := fullTextAnalyzerForIndex(idx)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	words := make([]string, 0)
+	scratch := fulltextWriteBuffers.Get().(*fulltextWriteScratch)
+	defer scratch.release()
 	fieldAware := fulltextVersionForIndex(idx) == fieldFulltextIndexVersion
 	var marker []byte
+	var position uint64
+	var used int64
+	budget := s.memoryBudget()
 	for _, name := range idx.columnNames() {
+		start := position
 		value := row[name]
-		if value.Null {
-			if fieldAware {
-				marker = binary.AppendUvarint(marker, 0)
+		if !value.Null {
+			err := scratch.words(analysis, value.String(), budget-int64(position)*16, func(word []byte) error {
+				at := position
+				position++
+				if !analysis.indexed(string(word)) {
+					return nil
+				}
+				id, exists := scratch.termIDs[string(word)]
+				if !exists {
+					used += int64(len(word)) + 64
+				}
+				used += 8
+				if used > budget {
+					return fmt.Errorf("fulltext postings exceed query memory budget")
+				}
+				scratch.addPosition(word, id, exists, at)
+				return nil
+			})
+			if err != nil {
+				return err
 			}
-			words = append(words, "")
-			continue
-		}
-		part, err := analysis.words(value.String(), s.memoryBudget()-int64(len(words))*16)
-		if err != nil {
-			return nil, err
 		}
 		if fieldAware {
-			marker = binary.AppendUvarint(marker, uint64(len(part)))
+			marker = binary.AppendUvarint(marker, position-start)
 		}
-		words = append(words, part...)
-		words = append(words, "") // phrases never cross fields
+		position++ // phrases never cross fields
 	}
-	positions := make(map[string][]uint64)
-	query := fulltextQuery{analysis: analysis}
-	var used int64
-	for position, word := range words {
-		if !query.indexed(word) {
-			continue
-		}
-		if _, ok := positions[word]; !ok {
-			used += int64(len(word)) + 64
-		}
-		used += 8
-		if used > s.memoryBudget() {
-			return nil, fmt.Errorf("fulltext postings exceed query memory budget")
-		}
-		positions[word] = append(positions[word], uint64(position))
+	if reserve != nil {
+		reserve(len(scratch.postings) + 1)
 	}
 	document := append(fulltextDocumentPrefix(idx), key...)
-	result := make([]storage.Mutation, 0, len(positions)+1)
 	if !fieldAware {
-		marker = binary.AppendUvarint(nil, uint64(len(words)))
+		marker = binary.AppendUvarint(nil, position)
 	}
-	result = append(result, storage.Mutation{Key: document, Value: marker, Delete: remove})
-	terms := make([]string, 0, len(positions))
-	for word := range positions {
-		terms = append(terms, word)
+	if err := emit(storage.Mutation{Key: document, Value: marker, Delete: remove}); err != nil {
+		return err
 	}
-	sort.Strings(terms)
-	for _, word := range terms {
+	sort.Strings(scratch.terms)
+	for _, word := range scratch.terms {
 		posting := append(fulltextPostingPrefix(idx, word), key...)
 		var value []byte
 		if !remove {
-			value = binary.AppendUvarint(value, uint64(len(positions[word])))
+			positions := scratch.postings[scratch.termIDs[word]]
+			value = binary.AppendUvarint(value, uint64(positions.count))
 			previous := uint64(0)
-			for _, position := range positions[word] {
+			for index := positions.first; index >= 0; index = scratch.positions[index].next {
+				position := scratch.positions[index].position
 				value = binary.AppendUvarint(value, position-previous)
 				previous = position
 			}
 		}
-		result = append(result, storage.Mutation{Key: posting, Value: value, Delete: remove})
+		if err := emit(storage.Mutation{Key: posting, Value: value, Delete: remove}); err != nil {
+			return err
+		}
 	}
-	return result, nil
+	return nil
 }
+
 func (s *Schema) indexRowMutations(idx *IndexInfo, row map[string]Value, key []byte, remove bool) ([]storage.Mutation, error) {
 	if idx.Fulltext {
 		return s.fulltextIndexMutations(idx, row, key, remove)
@@ -127,21 +142,19 @@ func (s *Schema) indexRowMutations(idx *IndexInfo, row map[string]Value, key []b
 	return []storage.Mutation{{Key: encodeRowIndexKey(idx, row, key), Value: s.encodeIndexValue(idx, row), Delete: remove}}, nil
 }
 func (s *Schema) writeIndexRow(idx *IndexInfo, row map[string]Value, key []byte, remove bool) error {
-	mutations, err := s.indexRowMutations(idx, row, key, remove)
-	if err != nil {
-		return err
+	if idx.Fulltext {
+		return s.writeFulltextMutations(idx, row, key, remove, nil, func(mutation storage.Mutation) error {
+			if mutation.Delete {
+				return s.remove(mutation.Key)
+			}
+			return s.writeOwnedValue(mutation.Key, mutation.Value)
+		})
 	}
-	for _, mutation := range mutations {
-		if mutation.Delete {
-			err = s.remove(mutation.Key)
-		} else {
-			err = s.write(mutation.Key, mutation.Value)
-		}
-		if err != nil {
-			return err
-		}
+	indexKey := encodeRowIndexKey(idx, row, key)
+	if remove {
+		return s.remove(indexKey)
 	}
-	return nil
+	return s.writeOwnedValue(indexKey, s.encodeIndexValue(idx, row))
 }
 
 // Older FULLTEXT metadata described ordinary document-value indexes. Upgrade

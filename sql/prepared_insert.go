@@ -124,14 +124,16 @@ func (s *Schema) insertPreparedValues(stmt *InsertStmt) (int64, bool, error) {
 	if err := s.checkConstraints(info.Name, info, p.row, nil); err != nil {
 		return 0, true, err
 	}
-	p.encoded = p.encoded[:0]
-	for _, col := range info.Columns {
-		p.encoded = appendValue(p.encoded, p.row[col.Name])
-	}
+	p.encoded = encodeRowInto(p.encoded, p.row, info)
 	if err := s.checkInterrupt(); err != nil {
 		return 0, true, err
 	}
-	s.txPut(p.key, p.encoded)
+	if cap(p.encoded) > 32<<10 {
+		s.txPutOwnedValue(p.key, p.encoded)
+		p.encoded = nil
+	} else {
+		s.txPut(p.key, p.encoded)
+	}
 	if err := s.updateIndexes(info.Name, info, p.row, p.key, true); err != nil {
 		return 0, true, err
 	}

@@ -9,16 +9,17 @@ import (
 // Derived lookups travel with immutable catalog snapshots. Row statements only
 // visit the indexes and unique predicates belonging to their own table.
 type catalogLookups struct {
-	uniqueMu       sync.RWMutex
-	indexes        map[string][]*IndexInfo
-	indexedColumns map[string][]ColumnDef
-	covering       map[*IndexInfo]*TableInfo
-	unique         map[string][][]string
-	foreign        map[string][]ForeignKeyDef
-	references     map[string][]referencingKey
-	maxTableName   int
-	tablesByID     map[uint64]*TableInfo
-	indexesByID    map[uint64]*IndexInfo
+	uniqueMu          sync.RWMutex
+	indexes           map[string][]*IndexInfo
+	indexedColumns    map[string][]ColumnDef
+	covering          map[*IndexInfo]*TableInfo
+	unique            map[string][][]string
+	foreign           map[string][]ForeignKeyDef
+	foreignProjection map[string][]pointDecodeMetadata
+	references        map[string][]referencingKey
+	maxTableName      int
+	tablesByID        map[uint64]*TableInfo
+	indexesByID       map[uint64]*IndexInfo
 }
 
 func (s *Schema) lookups() *catalogLookups {
@@ -63,6 +64,35 @@ func (s *Schema) lookups() *catalogLookups {
 			if len(name) > l.maxTableName {
 				l.maxTableName = len(name)
 			}
+		}
+		// Keep only the child and referenced parent columns in stored-row
+		// checks. Wide unrelated values need neither parsing nor copying.
+		foreignColumns := make(map[string]map[string]bool)
+		addForeignColumns := func(table string, columns []string) {
+			needed := foreignColumns[table]
+			if needed == nil {
+				needed = make(map[string]bool)
+				foreignColumns[table] = needed
+			}
+			for _, column := range columns {
+				needed[column] = true
+			}
+		}
+		for table, keys := range l.foreign {
+			for _, fk := range keys {
+				addForeignColumns(table, fk.Columns)
+				if parent := s.tables[fk.RefTable]; parent != nil {
+					columns := fk.RefColumns
+					if len(columns) == 0 {
+						columns = parent.PKColumns
+					}
+					addForeignColumns(fk.RefTable, columns)
+				}
+			}
+		}
+		l.foreignProjection = make(map[string][]pointDecodeMetadata, len(foreignColumns))
+		for table, needed := range foreignColumns {
+			l.foreignProjection[table] = tupleProjectionColumns(s.tables[table], needed)
 		}
 		s.catalogLookup = l
 	}

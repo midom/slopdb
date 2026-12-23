@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"io"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -408,6 +407,11 @@ func (r *SSTableReader) loadBlockMode(offset, size uint64, fillCache bool) ([]by
 }
 
 func (r *SSTableReader) loadBlockReaderMode(offset, size uint64, fillCache bool) (*BlockReader, error) {
+	return r.loadBlockReader(offset, size, fillCache, nil)
+}
+
+// Scratch belongs to a cache-bypassing iterator and is only used on a miss.
+func (r *SSTableReader) loadBlockReader(offset, size uint64, fillCache bool, scratch *blockReadScratch) (*BlockReader, error) {
 	key := blockCacheKey{table: r.cacheID, offset: offset, size: size, modified: r.modified}
 	cacheable := r.blocks != nil
 	if cacheable && r.verifyChanges {
@@ -424,12 +428,13 @@ func (r *SSTableReader) loadBlockReaderMode(offset, size uint64, fillCache bool)
 			return reader, nil
 		}
 	}
-	block, decodeBuffer, err := r.readBlockBytes(offset, size)
+	block, decodeBuffer, err := r.readBlockBytes(offset, size, scratch)
 	if err != nil {
 		return nil, err
 	}
 	reader := borrowedBlockReader(block)
 	reader.decodeBuffer = decodeBuffer
+	reader.borrowedData = scratch != nil
 	if err := reader.err; err != nil {
 		reader.release()
 		return nil, err
@@ -495,7 +500,7 @@ func (r *SSTableReader) readRawBlockInto(data, destination []byte) ([]byte, erro
 	if compressionType != kGzipCompression {
 		return nil, fmt.Errorf("unknown compression type: %d", compressionType)
 	}
-	decompressed, err := decodeGzipBlock(payload)
+	decompressed, err := decodeGzipBlockInto(payload, destination)
 	if err != nil {
 		return nil, fmt.Errorf("gzip decompress: %w", err)
 	}
@@ -566,7 +571,7 @@ func decodeLZ4RawBlockInto(payload, destination []byte) ([]byte, error) {
 	return destination, nil
 }
 
-func decodeGzipBlock(payload []byte) ([]byte, error) {
+func decodeGzipBlockInto(payload, destination []byte) ([]byte, error) {
 	var gr *gzip.Reader
 	var err error
 	if cached := gzipBlockDecoders.Get(); cached != nil {
@@ -578,13 +583,14 @@ func decodeGzipBlock(payload []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	decoded, readErr := io.ReadAll(gr)
+	buffer := bytes.NewBuffer(destination[:0])
+	_, readErr := buffer.ReadFrom(gr)
 	closeErr := gr.Close()
 	gzipBlockDecoders.Put(gr)
 	if readErr != nil {
 		return nil, readErr
 	}
-	return decoded, closeErr
+	return buffer.Bytes(), closeErr
 }
 
 func OpenSSTable(path string) (*SSTableReader, error) {
@@ -753,6 +759,7 @@ func decodeZstdBlockInto(payload, destination []byte) ([]byte, error) {
 
 type SSTableIterator struct {
 	reusableBlock BlockIterator
+	scratch       blockReadScratch
 	reader        *SSTableReader
 	idxIter       *BlockIterator
 	blockIter     *BlockIterator
@@ -835,7 +842,11 @@ func (it *SSTableIterator) openBlock(position bool) {
 		it.err = fmt.Errorf("invalid block handle")
 		return
 	}
-	reader, err := it.reader.loadBlockReaderMode(off, size, it.fillCache)
+	var scratch *blockReadScratch
+	if !it.fillCache {
+		scratch = &it.scratch
+	}
+	reader, err := it.reader.loadBlockReader(off, size, it.fillCache, scratch)
 	if err != nil {
 		it.err = err
 		return
@@ -907,7 +918,7 @@ func (it *SSTableIterator) Key() InternalKey {
 func (it *SSTableIterator) Value() []byte {
 	if it.valid {
 		// Returned values survive movement, eviction and close.
-		if it.blockIter.block.arena != nil || it.blockIter.block.decodeBuffer != nil {
+		if it.blockIter.block.arena != nil || it.blockIter.block.decodeBuffer != nil || it.blockIter.block.borrowedData {
 			return append([]byte(nil), it.value...)
 		}
 		return it.value
@@ -960,6 +971,7 @@ func (it *SSTableIterator) Close() {
 	it.clearBlock()
 	it.valid = false
 	it.closed = true
+	it.scratch = blockReadScratch{}
 	if it.reuseKeys {
 		it.key = InternalKey{}
 		it.reusableBlock = BlockIterator{}

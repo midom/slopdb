@@ -100,7 +100,7 @@ func TestHeapBlockCacheOwnsDecodeScratch(t *testing.T) {
 	c := newBlockCacheWithMemory(blockCacheShards*128, BlockCacheLRU, BlockCacheHeap)
 	defer c.close()
 	key := blockCacheKey{table: 1}
-	buffer := blockDecodeBuffers.Get().(*blockDecodeBuffer)
+	buffer := borrowBlockBuffer(pooledBlockReadBytes)
 	builder := NewBlockBuilder(128)
 	builder.Add([]byte("key"), []byte{42})
 	encoded := builder.Finish()
