@@ -373,7 +373,7 @@ func (db *Database) execAdmittedStatementsInto(ctx context.Context, stmts []sql.
 						err = schema.ExecuteStatement(func() error { var e error; result, e = executor.execStatement(stmt); return e })
 					}
 				case *sql.PragmaStmt:
-					if resolved.Name == "page_size" {
+					if resolved.Name == "page_size" || resolved.Name == "foreign_keys" {
 						result, err = executor.execStatement(stmt)
 					} else {
 						err = schema.ExecuteStatement(func() error { var e error; result, e = executor.execStatement(stmt); return e })

@@ -1688,6 +1688,10 @@ func (p *Parser) parseDrop() (Statement, error) {
 	}
 	if p.cur.Value == "TRIGGER" {
 		p.advance()
+		conditional, err := p.alterIfExists()
+		if err != nil {
+			return nil, err
+		}
 		if p.cur.Type != TokIdent && p.cur.Type != TokKeyword {
 			return nil, fmt.Errorf("expected trigger name")
 		}
@@ -1695,7 +1699,7 @@ func (p *Parser) parseDrop() (Statement, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &DropTriggerStmt{Name: name}, nil
+		return &DropTriggerStmt{Name: name, IfExists: conditional}, nil
 	}
 
 	kw := strings.ToUpper(p.cur.Value)
@@ -2638,7 +2642,7 @@ func (p *Parser) parsePragma() (Statement, error) {
 	if p.cur.Type == TokLParen {
 		p.advance()
 		for p.cur.Type != TokRParen && p.cur.Type != TokEOF {
-			arg, err := p.parseExpression()
+			arg, err := p.parsePragmaValue(name)
 			if err != nil {
 				return nil, err
 			}
@@ -2652,7 +2656,7 @@ func (p *Parser) parsePragma() (Statement, error) {
 		}
 	} else if p.cur.Type == TokEq {
 		p.advance()
-		val, err := p.parseExpression()
+		val, err := p.parsePragmaValue(name)
 		if err != nil {
 			return nil, err
 		}
@@ -2660,6 +2664,15 @@ func (p *Parser) parsePragma() (Statement, error) {
 	}
 
 	return stmt, nil
+}
+
+func (p *Parser) parsePragmaValue(name string) (Expression, error) {
+	if name == "foreign_keys" && (p.showWord("ON") || p.showWord("OFF") || p.showWord("YES") || p.showWord("NO")) {
+		value := NewTextValue(p.cur.Value)
+		p.advance()
+		return &LiteralExpr{Value: value}, nil
+	}
+	return p.parseExpression()
 }
 
 func (p *Parser) parseAnalyze() (Statement, error) {

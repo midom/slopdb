@@ -90,7 +90,7 @@ func (l *LSMTree) estimateRange(ctx context.Context, lower, upper []byte, snapsh
 			return RangeEstimate{}, fmt.Errorf("estimate SSTable %d: %w", slot.meta.Number, err)
 		}
 		size, rows, values, blocks, err := e.table(entry.reader, lower, upper)
-		view.cache.release(entry)
+		view.releaseFile(entry)
 		if err != nil {
 			return RangeEstimate{}, fmt.Errorf("estimate SSTable %d: %w", slot.meta.Number, err)
 		}

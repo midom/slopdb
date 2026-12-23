@@ -89,7 +89,7 @@ func TestCompactionRemovesCompletedOutputOnLaterFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = l.Close() })
 	for _, key := range []string{"a", "b"} {
-		if err := l.Put([]byte(key), []byte("value")); err != nil {
+		if err := l.Put([]byte(key), bytes.Repeat([]byte("v"), 8192)); err != nil {
 			t.Fatal(err)
 		}
 	}

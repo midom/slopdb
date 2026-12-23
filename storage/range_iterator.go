@@ -25,7 +25,7 @@ func (it *levelIterator) releaseCurrent() {
 		it.iter = nil
 	}
 	if it.entry != nil {
-		it.view.cache.release(it.entry)
+		it.view.releaseFile(it.entry)
 		it.entry = nil
 	}
 }

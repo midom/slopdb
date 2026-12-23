@@ -58,8 +58,9 @@ type Options struct {
 	VerifySSTableChanges bool             // diagnostic: stat files before cache hits to detect external modification
 	VerifyIndexesOnOpen  bool             // diagnostic: scan rows, validate indexed types and reconcile indexes on every open
 	MaxOpenFiles         int              // SSTable LRU capacity (default 500); active read views/iterators pin additional readers
+	L0StopWritesTrigger  int              // maximum L0 files before automatic flushes wait; zero derives a default
 	CompactionL0Trigger  int              // number of L0 files to trigger compaction (default 4)
-	TargetFileSize       int64            // uncompressed compaction output target in bytes (default 64 MiB)
+	TargetFileSize       int64            // encoded compaction output target in bytes (default 64 MiB)
 	BaseLevelSize        int64            // base level size in MB for L1 (default 10)
 	MaxSeekCompaction    int              // seek compaction allowed_seeks threshold (default 100)
 	MaxBackgroundJobs    int              // max disjoint background compactions (default 2); one immutable memtable flush runs separately

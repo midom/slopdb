@@ -43,6 +43,7 @@ func (l *LSMTree) populateStatusLocked(s *LSMStats) {
 	s.MaxOpenFiles, s.MaxBackgroundJobs = l.opt.MaxOpenFiles, l.opt.MaxBackgroundJobs
 	s.CompactionL0Trigger, s.BaseLevelBytes, s.BloomBitsPerKey = l.opt.CompactionL0Trigger, l.opt.BaseLevelSize*1024*1024, l.opt.BloomBitsKey
 	s.TargetFileBytes = l.opt.TargetFileSize
+	s.L0StopWritesTrigger = l.opt.L0StopWritesTrigger
 	s.ParallelMemtableWrites = l.opt.ParallelMemTableWrites && !l.opt.HashMemTable
 	s.FlushPending, s.CompactionScheduled, s.Closed = l.imm != nil, l.compactionScheduled, l.closed
 	s.ActiveCompactions, s.CompactingFiles = l.compactions, len(l.compacting)

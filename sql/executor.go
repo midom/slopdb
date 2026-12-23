@@ -74,6 +74,7 @@ type Schema struct {
 	expressionDialect        DefinitionDialect
 	catalogView              *CatalogSnapshot
 	describeTypes            *preparedTypeInference
+	foreignKeysDisabled      bool
 	foreignChanges           []foreignChange
 	foreignConstraintModes   map[string]bool
 	checkingDeferred         bool
@@ -92,7 +93,7 @@ type Schema struct {
 	statementCurrentSnapshot uint64
 	statementQuery           bool
 	statementConsistent      bool
-	consistentIndexDeletes   map[string]bool
+	consistentIndexDeletes   historicIndexDeletes
 	statementTime            time.Time
 	postgresTransactionTime  time.Time
 	mysqlRand                map[*FuncCallExpr]*mysqlRandState
@@ -140,6 +141,7 @@ type Schema struct {
 	inTx                 bool
 	txWrites             []txWrite
 	txLatest             map[string]int
+	txKeys               txKeys
 	txState              *schemaState
 	statementChanges     int64
 	subqueryMemos        map[*SelectStmt]*subqueryMemo
@@ -1176,7 +1178,7 @@ func (s *Schema) ExecutePragma(stmt *PragmaStmt) (*ResultSet, error) {
 			Rows:    []map[string]Value{},
 		}, nil
 	case "foreign_keys":
-		return &ResultSet{}, nil
+		return s.pragmaForeignKeys(stmt)
 	default:
 		return nil, fmt.Errorf("unknown pragma: %s", stmt.Name)
 	}
@@ -1865,10 +1867,13 @@ func (s *Schema) CreateTrigger(stmt *CreateTriggerStmt) error {
 	return s.saveTriggers()
 }
 func (s *Schema) DropTrigger(stmt *DropTriggerStmt) error {
-	s.ensureCatalogWritable()
 	if _, ok := s.triggers[stmt.Name]; !ok {
+		if stmt.IfExists {
+			return nil
+		}
 		return fmt.Errorf("trigger %q does not exist", stmt.Name)
 	}
+	s.ensureCatalogWritable()
 	delete(s.triggers, stmt.Name)
 	return s.saveTriggers()
 }
@@ -2095,6 +2100,7 @@ func (s *Schema) BeginWithOptions(stmt *BeginStmt) error {
 	}
 	s.txWrites = nil
 	s.txLatest = nil
+	s.txKeys = txKeys{}
 	s.savepoints = nil
 	s.txRowVersions = make(map[string]uint64)
 	s.txHasWrites = false
@@ -2462,6 +2468,8 @@ func (s *Schema) txAppend(key, value []byte, deleted bool) {
 	prev := -1
 	if index, ok := s.txLatest[name]; ok {
 		prev = index
+	} else {
+		s.txKeys.add(name)
 	}
 	s.txLatest[name] = len(s.txWrites)
 	s.txWrites = append(s.txWrites, txWrite{key: ownedKey, value: copyBytes(value), del: deleted, previous: prev})
@@ -2472,6 +2480,9 @@ func (s *Schema) txDelete(key []byte)     { s.txAppend(key, nil, true) }
 // Undo only the discarded suffix; savepoints and failed statements restore
 // prior values without rebuilding or scanning the transaction's write set.
 func (s *Schema) truncateTxWrites(pos int) {
+	if s.consistentIndexDeletes.pos > pos {
+		s.consistentIndexDeletes = historicIndexDeletes{}
+	}
 	for len(s.foreignChanges) > 0 && s.foreignChanges[len(s.foreignChanges)-1].position > pos {
 		s.foreignChanges = s.foreignChanges[:len(s.foreignChanges)-1]
 	}
@@ -2481,6 +2492,7 @@ func (s *Schema) truncateTxWrites(pos int) {
 			s.txLatest[string(w.key)] = w.previous
 		} else {
 			delete(s.txLatest, string(w.key))
+			s.txKeys.remove(string(w.key))
 		}
 	}
 	clear(s.txWrites[pos:])
@@ -2508,35 +2520,33 @@ func (s *Schema) txIterator(base storage.Iterator, lower, upper []byte) storage.
 // Reusable mode is reserved for consumers which decode/copy before movement.
 // The overlay must own its current base row before advancing a borrowed base.
 func (s *Schema) txIteratorMode(base storage.Iterator, lower, upper []byte, reusable bool) storage.Iterator {
-	rows := make([]storage.KeyValue, 0)
-	for _, index := range s.txLatest {
-		w := s.txWrites[index]
-		if lower != nil && bytes.Compare(w.key, lower) < 0 || upper != nil && bytes.Compare(w.key, upper) >= 0 {
-			continue
-		}
+	var rows []storage.KeyValue
+	s.txKeys.walk(lower, upper, func(key string) {
+		w := s.txWrites[s.txLatest[key]]
 		typ := uint8(1)
 		if w.del {
 			typ = 0
 		}
 		rows = append(rows, storage.KeyValue{Key: storage.InternalKey{UserKey: w.key, OpType: typ}, Value: w.value})
-	}
-	deletes, err := s.snapshotIndexDeletes()
+	})
+	deletes, err := s.snapshotIndexDeletes(lower, upper)
 	if err != nil {
 		return &transactionIterator{base: base, err: err, reusable: reusable}
 	}
-	for key := range deletes {
-		data := []byte(key)
-		if lower != nil && bytes.Compare(data, lower) < 0 || upper != nil && bytes.Compare(data, upper) >= 0 {
-			continue
+	if len(deletes) != 0 {
+		merged := make([]storage.KeyValue, 0, len(rows)+len(deletes))
+		for _, deletion := range deletes {
+			for len(rows) > 0 && bytes.Compare(rows[0].Key.UserKey, deletion.Key.UserKey) < 0 {
+				merged = append(merged, rows[0])
+				rows = rows[1:]
+			}
+			merged = append(merged, deletion)
 		}
-		if _, explicit := s.txLatest[key]; !explicit {
-			rows = append(rows, storage.KeyValue{Key: storage.InternalKey{UserKey: data, OpType: 0}})
-		}
+		rows = append(merged, rows...)
 	}
 	if len(rows) == 0 {
 		return base
 	}
-	sort.Slice(rows, func(i, j int) bool { return bytes.Compare(rows[i].Key.UserKey, rows[j].Key.UserKey) < 0 })
 	it := &transactionIterator{base: base, rows: rows, reusable: reusable}
 	it.Next()
 	return it
@@ -5976,12 +5986,23 @@ func (s *Schema) matchingDMLRows(tableName string, info *TableInfo, where Expres
 		}
 		return []storage.KeyValue{{Key: storage.InternalKey{UserKey: key}, Value: value}}, nil
 	}
-	plan := s.tuplePlan(&SelectStmt{From: tableName, Where: where, Limit: -1}, info)
+	accessWhere := where
+	if dmlHasMembershipSubquery(where) {
+		if s.selectDepth == 0 {
+			defer s.clearSelectCaches()
+		}
+		s.selectDepth++
+		defer func() { s.selectDepth-- }()
+		accessWhere = s.materializeDMLMembership(where)
+	}
+	plan := s.tuplePlan(&SelectStmt{From: tableName, Where: accessWhere, Limit: -1}, info)
 	var intervals []coveringInterval
 	residual := where
 	if plan != nil {
 		intervals = plan.intervals
-		residual = plan.residual
+		if accessWhere == where {
+			residual = plan.residual
+		}
 	} else {
 		prefix := []byte(s.tableDataPrefix(tableName))
 		intervals = []coveringInterval{{prefix, prefixSuccessor(prefix)}}

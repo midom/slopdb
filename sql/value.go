@@ -316,7 +316,10 @@ type CreateViewStmt struct {
 	SQL     string // raw SQL text of the SELECT for persistence
 }
 
-type DropTriggerStmt struct{ Name string }
+type DropTriggerStmt struct {
+	Name     string
+	IfExists bool
+}
 
 type DropViewStmt struct {
 	View string
@@ -534,9 +537,10 @@ type FuncCallExpr struct {
 }
 
 type InListExpr struct {
-	Expr Expression
-	List []Expression
-	Not  bool
+	materialized bool // bounded DML access list produced by a statement-local subquery
+	Expr         Expression
+	List         []Expression
+	Not          bool
 }
 
 type BetweenExpr struct {

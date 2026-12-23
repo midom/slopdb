@@ -13,35 +13,48 @@ type tableCache struct {
 	dir           string
 	blocks        *blockCache
 	verifyChanges bool
-	hits, misses  atomic.Int64
+	capacity      int
 }
 type tableCacheShard struct {
-	mu       sync.Mutex
-	capacity int
-	lru      *list.List
-	entries  map[uint64]*list.Element
-	loading  map[uint64]*tableLoad
-	closed   bool
+	mu           sync.RWMutex
+	capacity     int
+	lru          *list.List
+	entries      map[uint64]*list.Element
+	loading      map[uint64]*tableLoad
+	closed       bool
+	hits, misses atomic.Int64
+	padding      [64]byte
 }
 type tableLoad struct {
 	done chan struct{}
 	err  error
 }
 type cacheEntry struct {
-	number  uint64
-	reader  *SSTableReader
-	refs    atomic.Int64
-	touches atomic.Uint32
+	number uint64
+	reader *SSTableReader
+	refs   atomic.Int64
 }
 
-func (tc *tableCache) Hits() int64   { return tc.hits.Load() }
-func (tc *tableCache) Misses() int64 { return tc.misses.Load() }
+func (tc *tableCache) Hits() int64 {
+	var count int64
+	for i := range tc.shards {
+		count += tc.shards[i].hits.Load()
+	}
+	return count
+}
+func (tc *tableCache) Misses() int64 {
+	var count int64
+	for i := range tc.shards {
+		count += tc.shards[i].misses.Load()
+	}
+	return count
+}
 func newTableCache(dir string, capacity, blockBytes int, policy BlockCachePolicy, memory BlockCacheMemory) *tableCache {
 	n := 1
-	for n < 16 && n*2 <= capacity {
+	for n < 64 && n*4 <= capacity {
 		n *= 2
 	}
-	tc := &tableCache{shards: make([]tableCacheShard, n), dir: dir, blocks: newBlockCacheWithMemory(blockBytes, policy, memory)}
+	tc := &tableCache{shards: make([]tableCacheShard, n), dir: dir, capacity: capacity, blocks: newBlockCacheWithMemory(blockBytes, policy, memory)}
 	for i := range tc.shards {
 		s := &tc.shards[i]
 		s.capacity = capacity / n
@@ -72,20 +85,29 @@ func (tc *tableCache) get(number uint64) (*SSTableReader, error) {
 func (tc *tableCache) acquire(number uint64) (*cacheEntry, error) {
 	s := tc.shard(number)
 	for {
+		s.mu.RLock()
+		if elem := s.entries[number]; elem != nil {
+			e := elem.Value.(*cacheEntry)
+			e.refs.Add(1)
+			touch := s.hits.Add(1)%32 == 0
+			s.mu.RUnlock()
+			if touch && s.mu.TryLock() {
+				if s.entries[number] == elem {
+					s.lru.MoveToFront(elem)
+				}
+				s.mu.Unlock()
+			}
+			return e, nil
+		}
+		s.mu.RUnlock()
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
 			return nil, fmt.Errorf("table cache closed")
 		}
-		if elem := s.entries[number]; elem != nil {
-			e := elem.Value.(*cacheEntry)
-			e.refs.Add(1)
-			if e.touches.Add(1)%16 == 0 {
-				s.lru.MoveToFront(elem)
-			}
-			tc.hits.Add(1)
+		if s.entries[number] != nil {
 			s.mu.Unlock()
-			return e, nil
+			continue
 		}
 		if pending := s.loading[number]; pending != nil {
 			s.mu.Unlock()
@@ -97,7 +119,7 @@ func (tc *tableCache) acquire(number uint64) (*cacheEntry, error) {
 		}
 		pending := &tableLoad{done: make(chan struct{})}
 		s.loading[number] = pending
-		tc.misses.Add(1)
+		s.misses.Add(1)
 		s.mu.Unlock()
 		reader, err := openSSTable(filepath.Join(tc.dir, fmt.Sprintf("%d.sst", number)), tc.blocks, number)
 		if err == nil {

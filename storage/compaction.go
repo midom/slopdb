@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 )
 
 // Compact one higher-level file and its overlapping destination files instead
@@ -42,6 +43,89 @@ func (l *LSMTree) compactionInputsForLocked(level, start int) []*FileMetaData {
 		}
 	}
 	return inputs
+}
+
+// Use the current view's sorted ranges to choose a disjoint job without
+// scanning the full destination for every possible source file.
+func (l *LSMTree) availableCompactionInputsLocked(level int) []*FileMetaData {
+	source := l.levels[level]
+	if len(source) == 0 {
+		return nil
+	}
+	available := func(inputs []*FileMetaData) []*FileMetaData {
+		for _, f := range inputs {
+			if l.compacting[f.Number] {
+				return nil
+			}
+		}
+		return inputs
+	}
+	destination := l.levels[level+1]
+	if level == 0 {
+		return available(l.compactionInputsForLocked(level, 0))
+	}
+	for _, files := range [][]*FileMetaData{source, destination} {
+		for _, f := range files {
+			if f.hasRangeDeletes {
+				return available(l.compactionInputsForLocked(level, 0))
+			}
+		}
+	}
+	if l.view != nil && l.view.ordered[level+1] {
+		files := l.view.levels[level+1]
+		var best *FileMetaData
+		var start, end int
+		bestCost := ^uint64(0)
+		for _, f := range source {
+			if l.compacting[f.Number] {
+				continue
+			}
+			lo := sort.Search(len(files), func(i int) bool {
+				return bytes.Compare(files[i].meta.Largest.UserKey, f.Smallest.UserKey) >= 0
+			})
+			hi := lo
+			cost := f.FileSize
+			for hi < len(files) && bytes.Compare(files[hi].meta.Smallest.UserKey, f.Largest.UserKey) <= 0 {
+				if l.compacting[files[hi].meta.Number] {
+					cost = ^uint64(0)
+					break
+				}
+				cost += files[hi].meta.FileSize
+				hi++
+			}
+			if cost < bestCost {
+				best, bestCost, start, end = f, cost, lo, hi
+			}
+		}
+		if best == nil {
+			return nil
+		}
+		inputs := make([]*FileMetaData, 1, end-start+1)
+		inputs[0] = best
+		for _, slot := range files[start:end] {
+			inputs = append(inputs, slot.meta)
+		}
+		return inputs
+	}
+	var best []*FileMetaData
+	bestCost := ^uint64(0)
+	for i, f := range source {
+		if l.compacting[f.Number] {
+			continue
+		}
+		inputs := available(l.compactionInputsForLocked(level, i))
+		if inputs == nil {
+			continue
+		}
+		var cost uint64
+		for _, f := range inputs {
+			cost += f.FileSize
+		}
+		if cost < bestCost {
+			best, bestCost = inputs, cost
+		}
+	}
+	return best
 }
 
 type rawTableHeap []*SSTableIterator
@@ -108,6 +192,10 @@ func (l *LSMTree) hasLowerOverlapLocked(destination int, inputs []*FileMetaData)
 // The normal user iterator hides old versions and tombstones and cannot be used
 // here. The caller holds no storage mutex during reads, compression or file sync.
 func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level int, dropTombstones bool) (output []*FileMetaData, err error) {
+	return l.buildCompactionOutput(inputs, oldest, level, dropTombstones, false)
+}
+
+func (l *LSMTree) buildCompactionOutput(inputs []*FileMetaData, oldest uint64, level int, dropTombstones, singleOutput bool) (output []*FileMetaData, err error) {
 	var entries []*cacheEntry
 	var iterators []*SSTableIterator
 	var writer *tableOutput
@@ -162,7 +250,6 @@ func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level i
 	// File size stays bounded even in large levels. Never split a user key's
 	// versions across files, so point and snapshot reads retain their ordering.
 	target := l.opt.TargetFileSize
-	var size int64
 	finish := func() error {
 		meta, err := l.finishTableOutput(writer)
 		writer = nil
@@ -170,14 +257,13 @@ func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level i
 			return err
 		}
 		output = append(output, meta)
-		size = 0
 		return nil
 	}
 	var versions retainedVersions
 	for h.Len() > 0 {
 		it := h[0]
 		key := it.Key()
-		if writer != nil && size >= target && versions.newUserKey(key.UserKey) {
+		if writer != nil && !singleOutput && writer.offset >= uint64(target) && versions.newUserKey(key.UserKey) {
 			if err := finish(); err != nil {
 				return output, err
 			}
@@ -193,7 +279,6 @@ func (l *LSMTree) buildCompaction(inputs []*FileMetaData, oldest uint64, level i
 			if err := writer.Add(key, value); err != nil {
 				return output, err
 			}
-			size += int64(len(key.UserKey)) + int64(len(value)) + 48
 		}
 		it.Next()
 		if e := it.Err(); e != nil {

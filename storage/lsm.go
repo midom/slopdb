@@ -72,6 +72,7 @@ type LSMTree struct {
 	compactionWg          sync.WaitGroup
 	compactionScheduled   bool
 	compactions           int
+	intraL0Running        bool
 	compacting            map[uint64]bool
 	snapshotMu            sync.Mutex
 	snapshots             map[uint64]int
@@ -82,7 +83,7 @@ type LSMTree struct {
 	cacheHits   atomic.Int64
 	cacheMisses atomic.Int64
 
-	filePinMu   sync.Mutex
+	filePinMu   sync.RWMutex
 	filePins    map[uint64]*filePin
 	deferUnlink int
 }
@@ -114,9 +115,6 @@ func (l *LSMTree) pinViewFiles(files []viewFile) {
 }
 
 func (l *LSMTree) acquireViewFile(number uint64) (*cacheEntry, error) {
-	if entry := l.acquirePinnedFile(number); entry != nil {
-		return entry, nil
-	}
 	entry, err := l.tableCache.acquire(number)
 	if errors.Is(err, os.ErrNotExist) {
 		// Compaction may have pinned and unlinked this file after the first
@@ -129,8 +127,8 @@ func (l *LSMTree) acquireViewFile(number uint64) (*cacheEntry, error) {
 }
 
 func (l *LSMTree) acquirePinnedFile(number uint64) *cacheEntry {
-	l.filePinMu.Lock()
-	defer l.filePinMu.Unlock()
+	l.filePinMu.RLock()
+	defer l.filePinMu.RUnlock()
 	if p := l.filePins[number]; p != nil && p.entry != nil {
 		entry := p.entry
 		entry.refs.Add(1)
@@ -320,6 +318,12 @@ func NewLSMTree(dir string, opt *Options) (*LSMTree, error) {
 		if opt.MaxBackgroundJobs == 0 {
 			opt.MaxBackgroundJobs = 2
 		}
+	}
+	if opt.L0StopWritesTrigger == 0 {
+		opt.L0StopWritesTrigger = max(36, opt.CompactionL0Trigger+1)
+	}
+	if opt.L0StopWritesTrigger <= opt.CompactionL0Trigger {
+		return nil, fmt.Errorf("L0 stop trigger must exceed the compaction trigger")
 	}
 	if opt.BlockCacheSize < 0 || opt.WriteBufferSize < 0 || opt.BlockSize < 0 || opt.BloomBitsKey < 0 || opt.MaxOpenFiles < 0 || opt.CompactionL0Trigger < 0 || opt.BaseLevelSize < 0 || opt.TargetFileSize < 0 || opt.MaxBackgroundJobs < 0 {
 		return nil, fmt.Errorf("invalid negative storage option")
@@ -976,7 +980,7 @@ func readPointWithWorkspaceMode(view *readView, key []byte, snapshot, since uint
 				return err
 			}
 			kv, ok, rd, err := entry.reader.pointLookupWithStats(key, snapshot, workspace, bloomHits, bloomMisses)
-			view.cache.release(entry)
+			view.releaseFile(entry)
 			if err != nil {
 				return err
 			}
@@ -1080,7 +1084,8 @@ func (l *LSMTree) openFileIterator(f *FileMetaData) Iterator {
 }
 
 func (l *LSMTree) makeRoomForWrite() error {
-	for l.mem.ApproximateSize() >= l.opt.WriteBufferSize && l.imm != nil && l.bgErr == nil && !l.closed {
+	for l.mem.ApproximateSize() >= l.opt.WriteBufferSize && (l.imm != nil || len(l.levels[0]) >= l.opt.L0StopWritesTrigger) && l.bgErr == nil && !l.closed {
+		l.scheduleCompaction(0)
 		l.cond.Wait()
 	}
 	if l.closed {
@@ -1138,6 +1143,13 @@ func (l *LSMTree) scheduleCompaction(_ int) {
 	}
 	for l.compactions < limit {
 		level, inputs := l.pickCompactionLocked()
+		destination := level + 1
+		intra := false
+		if level < 0 && !l.intraL0Running {
+			if batch := l.intraL0InputsLocked(); batch != nil {
+				level, destination, inputs, intra = 0, 0, batch, true
+			}
+		}
 		if level < 0 {
 			return
 		}
@@ -1145,16 +1157,19 @@ func (l *LSMTree) scheduleCompaction(_ int) {
 			l.compacting[f.Number] = true
 		}
 		oldest := l.oldestSnapshotLocked()
-		dropTombstones := !l.hasLowerOverlapLocked(level+1, inputs)
+		dropTombstones := !intra && !l.hasLowerOverlapLocked(destination, inputs)
+		if intra {
+			l.intraL0Running = true
+		}
 		l.compactions++
 		l.compactionWg.Add(1)
-		go func(level int, inputs []*FileMetaData, oldest uint64, dropTombstones bool) {
+		go func(destination int, inputs []*FileMetaData, oldest uint64, dropTombstones, intra bool) {
 			defer l.compactionWg.Done()
-			output, err := l.buildCompaction(inputs, oldest, level+1, dropTombstones)
+			output, err := l.buildCompactionOutput(inputs, oldest, destination, dropTombstones, intra)
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			if err == nil {
-				err = l.installCompactionLocked(level, inputs, output)
+				err = l.installCompactionToLevelLocked(inputs, output, destination)
 			}
 			if err != nil {
 				l.bgErr = err
@@ -1162,52 +1177,67 @@ func (l *LSMTree) scheduleCompaction(_ int) {
 			for _, f := range inputs {
 				delete(l.compacting, f.Number)
 			}
+			if intra {
+				l.intraL0Running = false
+			}
 			l.compactions--
 			l.cond.Broadcast()
 			l.scheduleCompaction(0)
-		}(level, inputs, oldest, dropTombstones)
+		}(destination, inputs, oldest, dropTombstones, intra)
 	}
 }
 func (l *LSMTree) pickCompactionLocked() (int, []*FileMetaData) {
-	for level := 0; level < maxLevels-1; level++ {
-		if level == 0 {
-			if len(l.levels[0]) < l.opt.CompactionL0Trigger {
-				continue
-			}
-		} else {
-			var size int64
-			for _, f := range l.levels[level] {
-				size += int64(f.FileSize)
-			}
-			if size <= l.opt.levelSizeMultiplier(level)*1024*1024 {
-				continue
+	var scores [maxLevels - 1]float64
+	if len(l.levels[0]) >= l.opt.CompactionL0Trigger {
+		scores[0] = float64(len(l.levels[0])) / float64(l.opt.CompactionL0Trigger)
+	}
+	for level := 1; level < maxLevels-1; level++ {
+		var size uint64
+		for _, f := range l.levels[level] {
+			size += f.FileSize
+		}
+		target := float64(l.opt.levelSizeMultiplier(level)) * (1 << 20)
+		if float64(size) > target {
+			scores[level] = float64(size) / target
+		}
+	}
+	for {
+		level := -1
+		score := 0.0
+		for i, candidate := range scores {
+			if candidate > score {
+				level, score = i, candidate
 			}
 		}
-		var best []*FileMetaData
-		var bestCost uint64 = ^uint64(0)
-		for i := range l.levels[level] {
-			inputs := l.compactionInputsForLocked(level, i)
-			busy := false
-			var cost uint64
-			for _, f := range inputs {
-				if l.compacting[f.Number] {
-					busy = true
-					break
-				}
-				cost += f.FileSize
-			}
-			if !busy && cost < bestCost {
-				best, bestCost = inputs, cost
-			}
-			if level == 0 {
-				break
-			}
+		if level < 0 {
+			return -1, nil
 		}
-		if best != nil {
+		scores[level] = 0
+		if best := l.availableCompactionInputsLocked(level); best != nil {
 			return level, best
 		}
 	}
-	return -1, nil
+}
+
+// When promotion is blocked by a reserved L1 file, merge a bounded group of
+// small L0 files independently. Retain tombstones because other L0 files can
+// overlap the group. A single output guarantees forward progress in file count.
+func (l *LSMTree) intraL0InputsLocked() []*FileMetaData {
+	if len(l.levels[0]) < l.opt.CompactionL0Trigger {
+		return nil
+	}
+	count := min(8, max(2, l.opt.CompactionL0Trigger))
+	maxFile := uint64(max(l.opt.TargetFileSize, int64(l.opt.WriteBufferSize))) * 2
+	var batch []*FileMetaData
+	for _, f := range l.levels[0] {
+		if !l.compacting[f.Number] && f.FileSize <= maxFile {
+			batch = append(batch, f)
+			if len(batch) == count {
+				return batch
+			}
+		}
+	}
+	return nil
 }
 
 func (l *LSMTree) compactLevelLocked(level int) error {
@@ -2091,7 +2121,7 @@ type LSMStats struct {
 	WALRecords, WALPayloadBytes, WALSyncs, WALWriteErrors, WALSyncErrors              int64
 	Memtable, ImmutableMemtable                                                       MemTableStats
 	WriteBufferBytes, BlockCacheCapacityBytes                                         int64
-	MaxOpenFiles, MaxBackgroundJobs, CompactionL0Trigger                              int
+	MaxOpenFiles, MaxBackgroundJobs, CompactionL0Trigger, L0StopWritesTrigger         int
 	BaseLevelBytes, TargetFileBytes                                                   int64
 	BloomBitsPerKey                                                                   int
 	ParallelMemtableWrites, FlushPending, CompactionScheduled, Closed                 bool

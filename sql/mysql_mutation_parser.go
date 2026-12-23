@@ -69,7 +69,7 @@ func (p *Parser) parseMySQLDeleteTables(stmt *DeleteStmt) error {
 	if strings.EqualFold(p.cur.Value, "FROM") {
 		p.advance()
 		// A single-table DELETE and the USING form share their initial target.
-		if p.cur.Type != TokIdent {
+		if p.cur.Type != TokIdent && !(p.cur.Type == TokKeyword && p.cur.Value == "TEXT") {
 			return fmt.Errorf("expected DELETE table")
 		}
 		var err error

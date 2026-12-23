@@ -77,6 +77,12 @@ candidate key with compatible column types. Composite and self references are
 supported, including reordered candidate-key columns and an omitted referenced
 column list that defaults to the parent's primary key.
 
+Foreign-key enforcement defaults to on. `PRAGMA foreign_keys` reports the
+connection's setting, and `PRAGMA foreign_keys = OFF` disables DML checks and
+referential actions on that connection. Set it outside a transaction. As in
+SQLite, a change requested during a transaction has no effect. Re-enabling
+checks applies to subsequent writes.
+
 Validation uses the final statement state, permitting a multi-row self reference
 to a parent inserted later in the same statement. Any NULL component exempts a
 reference (MATCH SIMPLE). Missing parents, parent deletes or key changes that

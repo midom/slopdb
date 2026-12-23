@@ -99,7 +99,7 @@ func TestArenaCompactionSnapshotAndLevelIteratorRelease(t *testing.T) {
 	o := pageTestOptions()
 	o.BlockCacheMemory = BlockCacheMmap
 	o.BlockCacheSize = 4 << 20
-	o.TargetFileSize = 1 << 20
+	o.TargetFileSize = 8 << 10
 	o.CompressionType = ZstdCompression
 	l, err := NewLSMTree(filepath.Join(t.TempDir(), "database"), o)
 	if err != nil {

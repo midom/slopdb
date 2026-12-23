@@ -3,6 +3,8 @@ package sql
 import (
 	"fmt"
 	"strings"
+
+	"slopdb/storage"
 )
 
 // IsolationLevel controls consistent reads using the session dialect's policy.
@@ -170,40 +172,44 @@ func (p *Parser) parseIsolationLevel() (IsolationLevel, error) {
 // Current-read updates remove current index keys, which can differ from the
 // keys visible in an older transaction snapshot. Hide the historic payloads
 // behind our row overlay too, without committing extra index deletions.
-func (s *Schema) snapshotIndexDeletes() (map[string]bool, error) {
+func (s *Schema) snapshotIndexDeletes(lower, upper []byte) ([]storage.KeyValue, error) {
 	if !s.inTx || !s.consistentSnapshotActive || s.statementSnapshot != s.consistentSnapshot || len(s.txLatest) == 0 {
 		return nil, nil
 	}
-	if s.consistentIndexDeletes != nil {
-		return s.consistentIndexDeletes, nil
+	catalog := s.lookups()
+	deletes := &s.consistentIndexDeletes
+	if deletes.catalog != catalog {
+		*deletes = historicIndexDeletes{catalog: catalog, seen: make(map[string]bool)}
 	}
-	deletes := make(map[string]bool)
-	for key := range s.txLatest {
-		data := []byte(key)
-		if len(data) == 0 || data[0] != 1 || s.temporaryKey(data) {
-			continue
-		}
-		table, info := s.rowTable(data)
-		if info == nil {
-			continue
-		}
-		old, found, err := s.lsm.GetAtForReader(data, s.consistentSnapshot, s.snapshotReader)
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			continue
-		}
-		row := decodeRow(old, info)
-		for _, idx := range s.tableIndexes(table) {
-			if idx.Fulltext {
-				continue
+	for deletes.pos < len(s.txWrites) {
+		data := s.txWrites[deletes.pos].key
+		if len(data) > 0 && data[0] == 1 && !deletes.seen[string(data)] {
+			table, info := s.rowTable(data)
+			if info != nil {
+				old, found, err := s.lsm.GetAtForReader(data, s.consistentSnapshot, s.snapshotReader)
+				if err != nil {
+					return nil, err
+				}
+				if found {
+					row := decodeRow(old, info)
+					for _, idx := range s.tableIndexes(table) {
+						if !idx.Fulltext {
+							deletes.keys.add(string(encodeRowIndexKey(idx, row, data)))
+						}
+					}
+				}
 			}
-			deletes[string(encodeRowIndexKey(idx, row, data))] = true
+			deletes.seen[string(data)] = true
 		}
+		deletes.pos++
 	}
-	s.consistentIndexDeletes = deletes
-	return deletes, nil
+	var rows []storage.KeyValue
+	deletes.keys.walk(lower, upper, func(key string) {
+		if _, explicit := s.txLatest[key]; !explicit {
+			rows = append(rows, storage.KeyValue{Key: storage.InternalKey{UserKey: []byte(key)}})
+		}
+	})
+	return rows, nil
 }
 
 func (p *Parser) parseSetIsolation() (Statement, error) {

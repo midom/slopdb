@@ -85,7 +85,6 @@ func (s *Schema) RefreshReadCommitted() error {
 // A new snapshot for each statement gives READ COMMITTED, including in a tx.
 func (s *Schema) StartStatement() error {
 	s.EndStatement()
-	s.consistentIndexDeletes = nil
 	s.statementTime = StatementTime(s.ctx)
 	s.mysqlFunctions.generated = false
 	s.mysqlFunctions.calculatedRowsValid = false
@@ -444,7 +443,7 @@ func (s *Schema) endTransaction() {
 	s.foreignConstraintModes = nil
 	s.checkingDeferred = false
 	s.releaseConsistentSnapshot()
-	s.consistentIndexDeletes = nil
+	s.consistentIndexDeletes = historicIndexDeletes{}
 	s.txIsolation = ""
 	s.rowIDDirty = false
 	if s.parent != nil {
@@ -454,6 +453,7 @@ func (s *Schema) endTransaction() {
 	s.postgresTransactionTime = time.Time{}
 	s.txWrites = nil
 	s.txLatest = nil
+	s.txKeys = txKeys{}
 	s.txState = nil
 	s.txTemporary = nil
 	s.savepoints = nil

@@ -181,7 +181,7 @@ func tupleConstraints(where Expression, table, alias string, info *TableInfo) ma
 					seen[key] = true
 				}
 			}
-			if len(list) > 1024 {
+			if len(list) > maxTupleList(in) {
 				return
 			}
 			c := constraint(name)
@@ -315,7 +315,11 @@ func buildTuplePlan(stmt *SelectStmt, info *TableInfo, idx *IndexInfo, constrain
 		} else {
 			break
 		}
-		if len(values) > 0 && len(starts) > 1024/len(values) {
+		listLimit := 1024
+		if list, ok := term.(*InListExpr); ok {
+			listLimit = maxTupleList(list)
+		}
+		if len(values) > 0 && len(starts) > listLimit/len(values) {
 			break
 		}
 		var next [][]byte

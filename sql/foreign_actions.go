@@ -15,7 +15,7 @@ type foreignChange struct {
 }
 
 func (s *Schema) recordForeignChange(table string, key []byte, before, after map[string]Value) {
-	if len(s.lookups().references[table]) == 0 {
+	if s.foreignKeysDisabled || len(s.lookups().references[table]) == 0 {
 		return
 	}
 	clone := func(row map[string]Value) map[string]Value {
@@ -190,7 +190,7 @@ func (s *Schema) foreignKeyDeferred(table string, fk ForeignKeyDef) bool {
 }
 
 func (s *Schema) checkDeferredForeignKeys() error {
-	if !s.inTx {
+	if !s.inTx || s.foreignKeysDisabled {
 		return nil
 	}
 	pending := false

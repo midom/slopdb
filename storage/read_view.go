@@ -27,6 +27,7 @@ type readView struct {
 	rangeFiles      [][]viewFile
 	ordered         []bool
 	hasRanges       []bool
+	openFiles       map[uint64]*atomic.Pointer[cacheEntry]
 	cache           *tableCache
 	lsm             *LSMTree
 }
@@ -50,10 +51,30 @@ func (v *readView) releaseReader(shard uint64) {
 }
 
 func (v *readView) acquireFile(number uint64) (*cacheEntry, error) {
-	if v.lsm != nil {
-		return v.lsm.acquireViewFile(number)
+	slot := v.openFiles[number]
+	if slot != nil {
+		if entry := slot.Load(); entry != nil {
+			return entry, nil
+		}
 	}
-	return v.cache.acquire(number)
+	var entry *cacheEntry
+	var err error
+	if v.lsm != nil {
+		entry, err = v.lsm.acquireViewFile(number)
+	} else {
+		entry, err = v.cache.acquire(number)
+	}
+	if err == nil && slot != nil && !slot.CompareAndSwap(nil, entry) {
+		v.cache.release(entry)
+		entry = slot.Load()
+	}
+	return entry, err
+}
+
+func (v *readView) releaseFile(entry *cacheEntry) {
+	if v.openFiles[entry.number] == nil {
+		v.cache.release(entry)
+	}
 }
 
 func (v *readView) closeIfUnused() {
@@ -66,6 +87,11 @@ func (v *readView) closeIfUnused() {
 		}
 	}
 	if v.closed.CompareAndSwap(false, true) {
+		for _, slot := range v.openFiles {
+			if entry := slot.Load(); entry != nil {
+				v.cache.release(entry)
+			}
+		}
 		if v.lsm != nil {
 			v.lsm.unpinViewFiles(v.files)
 		}
@@ -163,6 +189,16 @@ func (l *LSMTree) publishViewLocked() {
 	// Newer tables are more likely to contain the winning point version.
 	// Once it is found, tables whose maximum sequence is older can be skipped.
 	sort.SliceStable(v.levels[0], func(i, j int) bool { return v.levels[0][i].meta.maxSeq > v.levels[0][j].meta.maxSeq })
+	// Small views can hold one reader reference per file without pinning a
+	// large database's full descriptor inventory. Reuse slots across views
+	// through the existing cache when the next view first touches a file.
+	if len(v.files) > 0 && len(v.files) <= l.tableCache.capacity {
+		slots := make([]atomic.Pointer[cacheEntry], len(v.files))
+		v.openFiles = make(map[uint64]*atomic.Pointer[cacheEntry], len(slots))
+		for i, file := range v.files {
+			v.openFiles[file.meta.Number] = &slots[i]
+		}
+	}
 	l.pinViewFiles(v.files)
 	old := l.replaceView(v)
 	if old != nil {
@@ -444,7 +480,7 @@ func (it *viewTableIterator) Close() {
 		it.iter = nil
 	}
 	if it.entry != nil {
-		it.view.cache.release(it.entry)
+		it.view.releaseFile(it.entry)
 		it.entry = nil
 	}
 }

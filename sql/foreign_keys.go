@@ -207,6 +207,9 @@ func (s *Schema) checkForeignRow(table string, row map[string]Value) error {
 // Validate the final statement state, so self references and multi-row changes
 // are checked atomically instead of rejecting a parent inserted later in VALUES.
 func (s *Schema) checkStatementForeignKeys(pos int) error {
+	if s.foreignKeysDisabled {
+		return nil
+	}
 	lookup := s.lookups()
 	if len(lookup.foreign) == 0 {
 		return nil
@@ -425,4 +428,37 @@ func foreignOptionsSQL(fk ForeignKeyDef) string {
 		}
 	}
 	return text.String()
+}
+
+func (s *Schema) pragmaForeignKeys(stmt *PragmaStmt) (*ResultSet, error) {
+	value := stmt.Value
+	if len(stmt.Args) == 1 && value == nil {
+		value = stmt.Args[0]
+	} else if len(stmt.Args) > 0 {
+		return nil, fmt.Errorf("PRAGMA foreign_keys expects one setting")
+	}
+	if value == nil {
+		var enabled int64 = 1
+		if s.foreignKeysDisabled {
+			enabled = 0
+		}
+		return s.singleValueResult("foreign_keys", NewIntValue(enabled))
+	}
+	// Like SQLite, settings cannot change in an active transaction.
+	if s.inTx {
+		return &ResultSet{}, nil
+	}
+	v, err := s.evalExpr(value, nil)
+	if err != nil {
+		return nil, err
+	}
+	switch strings.ToLower(v.String()) {
+	case "0", "off", "false", "no":
+		s.foreignKeysDisabled = true
+	case "1", "on", "true", "yes":
+		s.foreignKeysDisabled = false
+	default:
+		return nil, fmt.Errorf("PRAGMA foreign_keys expects ON or OFF")
+	}
+	return &ResultSet{}, nil
 }

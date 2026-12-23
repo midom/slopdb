@@ -68,14 +68,17 @@ func (s *SessionVariableStmt) ReadsData() bool {
 	}
 	return found
 }
-func (s *Schema) ResetSessionState() { s.sessionState.Reset() }
+func (s *Schema) ResetSessionState() {
+	s.sessionState.Reset()
+	s.foreignKeysDisabled = false
+}
 
 // ResetForReuse restores session-local settings (dialect, isolation, schema
 // search path, read barrier, user variables, and temporary tables) to defaults
 // without tearing down the session or invalidating prepared statements.
 func (s *Schema) ResetForReuse() {
 	s.DiscardTemporaryTables()
-	s.sessionState.Reset()
+	s.ResetSessionState()
 	var baseDialect Dialect
 	var baseIsolation IsolationLevel
 	if s.parent != nil {
