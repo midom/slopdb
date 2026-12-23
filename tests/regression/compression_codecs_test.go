@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
-	"io"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -21,6 +20,8 @@ import (
 
 	"slopdb/storage"
 )
+
+const compressionCodecsLZ4BlockTag = 5
 
 func compressionCodecsMust(testState *regressionEnv, err error) {
 	testState.t.Helper()
@@ -89,7 +90,7 @@ func compressionCodecsTables(testState *regressionEnv) string {
 		{"gzip", storage.GzipCompression, 1},
 		{"zstd", storage.ZstdCompression, 2},
 		{"snappy", storage.SnappyCompression, 3},
-		{"lz4", storage.LZ4Compression, 4},
+		{"lz4", storage.LZ4Compression, compressionCodecsLZ4BlockTag},
 	} {
 		opt := storage.DefaultOptions()
 		opt.BlockSize = 256
@@ -148,8 +149,14 @@ func compressionCodecsTables(testState *regressionEnv) string {
 					if tc.tag == 3 {
 						raw, err = snappy.Decode(nil, b[:len(b)-5])
 					} else {
-						compressionCodecsCheck(testState, bytes.Equal(b[:4], []byte{4, 34, 77, 24}), "lz4 frame magic")
-						raw, err = io.ReadAll(lz4.NewReader(bytes.NewReader(b[:len(b)-5])))
+						payload := b[:len(b)-5]
+						size, header := binary.Uvarint(payload)
+						compressionCodecsCheck(testState, header > 0 && header < len(payload) && size > 0 && size <= uint64(storage.MaxPageSize), "lz4 raw block header")
+						raw = make([]byte, int(size))
+						var decoded int
+						decoded, err = lz4.UncompressBlock(payload[header:], raw)
+						compressionCodecsMust(testState, err)
+						compressionCodecsCheck(testState, decoded == len(raw), "lz4 raw block size")
 					}
 					compressionCodecsMust(testState, err)
 					bi := storage.NewBlockReader(raw).NewIterator()
@@ -299,7 +306,7 @@ func compressionCodecsMixed(testState *regressionEnv) {
 		compressionCodecsMust(testState, l.Close())
 	}
 	seen := compressionCodecsDirTags(testState, dir)
-	for _, tag := range []byte{0, 1, 2, 3, 4} {
+	for _, tag := range []byte{0, 1, 2, 3, compressionCodecsLZ4BlockTag} {
 		compressionCodecsCheck(testState, seen[tag] > 0, "mixed codec absent")
 	}
 	opt.CompressionType = storage.ZstdCompression
@@ -362,7 +369,7 @@ func compressionCodecsCli(testState *regressionEnv) {
 			tag = 3
 		}
 		if codec == "lz4" {
-			tag = 4
+			tag = compressionCodecsLZ4BlockTag
 		}
 		for _, path := range []string{dir, other} {
 			compressionCodecsCheck(testState, compressionCodecsDirTags(testState, path)[tag] > 0, "CLI option/.open did not apply "+codec)
@@ -391,7 +398,7 @@ func compressionCodecsCodecCorrupt(testState *regressionEnv) {
 		compressionCodecsMust(testState, err)
 		tag := byte(3)
 		if codec == "lz4" {
-			tag = 4
+			tag = compressionCodecsLZ4BlockTag
 		}
 		for _, h := range compressionCodecsHandles(testState, original) {
 			if original[h.Offset+h.Size-1] == tag {
@@ -427,7 +434,7 @@ func compressionCodecsCodecCorrupt(testState *regressionEnv) {
 			}
 		}
 	}
-	testState.t.Log("PASS malformed Snappy/LZ4 frames and CRC errors")
+	testState.t.Log("PASS malformed Snappy/LZ4 blocks and CRC errors")
 }
 func TestCompressionCodecs(testT *testing.T) {
 	testState := newRegressionEnv(testT)

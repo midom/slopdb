@@ -23,10 +23,11 @@ const kTableMagicNumber uint64 = 0xdb4775248b80fb57
 const (
 	kNoCompression = 0
 	// Stable on-disk codec tags; do not renumber.
-	kGzipCompression   = 1
-	kZstdCompression   = 2
-	kSnappyCompression = 3
-	kLZ4Compression    = 4
+	kGzipCompression     = 1
+	kZstdCompression     = 2
+	kSnappyCompression   = 3
+	kLZ4Compression      = 4 // legacy LZ4 frame
+	kLZ4BlockCompression = 5
 )
 
 // SSTableZstdWindowSizeForBlock returns the maximum back-reference distance for
@@ -121,7 +122,7 @@ type SSTableWriter struct {
 	curBlock         *BlockBuilder
 	compression      CompressionType
 	zstdEncoder      *zstd.Encoder
-	lz4Encoder       *lz4.Writer
+	lz4Compressor    *lz4.Compressor
 	compressedBlock  []byte
 	checksummedBlock []byte
 	encodedKey       []byte
@@ -167,12 +168,9 @@ func NewSSTableWriter(path string, opt *Options) (*SSTableWriter, error) {
 			return nil, fmt.Errorf("zstd encoder: %w", err)
 		}
 	}
-	var lz4Encoder *lz4.Writer
+	var lz4Compressor *lz4.Compressor
 	if compression == LZ4Compression {
-		lz4Encoder = lz4.NewWriter(nil)
-		if err := lz4Encoder.Apply(lz4.BlockSizeOption(lz4.Block64Kb), lz4.ConcurrencyOption(1)); err != nil {
-			return nil, fmt.Errorf("lz4 encoder: %w", err)
-		}
+		lz4Compressor = new(lz4.Compressor)
 	}
 	f, err := os.Create(path)
 	if err != nil {
@@ -182,13 +180,13 @@ func NewSSTableWriter(path string, opt *Options) (*SSTableWriter, error) {
 		return nil, err
 	}
 	return &SSTableWriter{
-		file:        f,
-		writer:      bufio.NewWriterSize(f, 64*1024),
-		opt:         &options,
-		indexBlock:  NewBlockBuilder(options.BlockSize),
-		compression: compression,
-		zstdEncoder: encoder,
-		lz4Encoder:  lz4Encoder,
+		file:          f,
+		writer:        bufio.NewWriterSize(f, 64*1024),
+		opt:           &options,
+		indexBlock:    NewBlockBuilder(options.BlockSize),
+		compression:   compression,
+		zstdEncoder:   encoder,
+		lz4Compressor: lz4Compressor,
 	}, nil
 }
 
@@ -274,18 +272,10 @@ func (w *SSTableWriter) flushBlock() error {
 			compressionType = kSnappyCompression
 		}
 	case LZ4Compression:
-		var compressed bytes.Buffer
-		w.lz4Encoder.Reset(&compressed)
-		if _, err := w.lz4Encoder.Write(rawBlock); err != nil {
-			w.lz4Encoder.Reset(nil)
-			return fmt.Errorf("lz4 compress: %w", err)
-		}
-		if err := w.lz4Encoder.Close(); err != nil {
-			return fmt.Errorf("lz4 compress: %w", err)
-		}
-		if compressed.Len() < len(rawBlock) {
-			blockData = compressed.Bytes()
-			compressionType = kLZ4Compression
+		w.compressedBlock = encodeLZ4RawBlock(w.lz4Compressor, rawBlock, w.compressedBlock)
+		if len(w.compressedBlock) != 0 {
+			blockData = w.compressedBlock
+			compressionType = kLZ4BlockCompression
 		}
 	}
 
@@ -377,9 +367,6 @@ func (w *SSTableWriter) Finish() (FileMetaData, error) {
 }
 
 func (w *SSTableWriter) Close() error {
-	if w.lz4Encoder != nil {
-		w.lz4Encoder.Reset(nil)
-	}
 	if w.zstdEncoder != nil {
 		return errors.Join(w.zstdEncoder.Close(), w.file.Close())
 	}
@@ -484,7 +471,14 @@ func (r *SSTableReader) readRawBlockInto(data, destination []byte) ([]byte, erro
 		return decoded, nil
 	}
 	if compressionType == kLZ4Compression {
-		decoded, err := decodeLZ4Block(payload)
+		decoded, err := decodeLZ4BlockInto(payload, destination)
+		if err != nil {
+			return nil, fmt.Errorf("lz4 decompress: %w", err)
+		}
+		return decoded, nil
+	}
+	if compressionType == kLZ4BlockCompression {
+		decoded, err := decodeLZ4RawBlockInto(payload, destination)
 		if err != nil {
 			return nil, fmt.Errorf("lz4 decompress: %w", err)
 		}
@@ -511,7 +505,7 @@ func (r *SSTableReader) readRawBlockInto(data, destination []byte) ([]byte, erro
 var lz4BlockDecoders sync.Pool
 var gzipBlockDecoders sync.Pool
 
-func decodeLZ4Block(payload []byte) ([]byte, error) {
+func decodeLZ4BlockInto(payload, destination []byte) ([]byte, error) {
 	var lr *lz4.Reader
 	if cached := lz4BlockDecoders.Get(); cached != nil {
 		lr = cached.(*lz4.Reader)
@@ -519,10 +513,57 @@ func decodeLZ4Block(payload []byte) ([]byte, error) {
 	} else {
 		lr = lz4.NewReader(bytes.NewReader(payload))
 	}
-	decoded, err := io.ReadAll(lr)
+	buffer := bytes.NewBuffer(destination[:0])
+	_, err := lr.WriteTo(buffer)
 	lr.Reset(nil)
 	lz4BlockDecoders.Put(lr)
-	return decoded, err
+	return buffer.Bytes(), err
+}
+
+// The page target can be exceeded by record/restart overhead or a large value.
+// Keep oversized blocks uncompressed so raw-block decode has a fixed bound.
+func encodeLZ4RawBlock(compressor *lz4.Compressor, raw, destination []byte) []byte {
+	if int64(len(raw)) > MaxPageSize {
+		return destination[:0]
+	}
+	var header [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(header[:], uint64(len(raw)))
+	if n >= len(raw) {
+		return destination[:0]
+	}
+	// Leave room only for encodings that save space, including the size header.
+	if cap(destination) < len(raw) {
+		destination = make([]byte, len(raw))
+	} else {
+		destination = destination[:len(raw)]
+	}
+	size, err := compressor.CompressBlock(raw, destination[n:])
+	if err != nil || size == 0 || n+size >= len(raw) {
+		return destination[:0]
+	}
+	copy(destination[:n], header[:n])
+	return destination[:n+size]
+}
+
+func decodeLZ4RawBlockInto(payload, destination []byte) ([]byte, error) {
+	rawSize, headerSize := binary.Uvarint(payload)
+	if headerSize <= 0 || headerSize >= len(payload) || rawSize == 0 || rawSize > uint64(MaxPageSize) {
+		return nil, fmt.Errorf("invalid uncompressed block length")
+	}
+	size := int(rawSize)
+	if cap(destination) < size {
+		destination = make([]byte, size)
+	} else {
+		destination = destination[:size]
+	}
+	n, err := lz4.UncompressBlock(payload[headerSize:], destination)
+	if err != nil {
+		return nil, err
+	}
+	if n != size {
+		return nil, fmt.Errorf("decoded %d bytes, want %d", n, size)
+	}
+	return destination, nil
 }
 
 func decodeGzipBlock(payload []byte) ([]byte, error) {

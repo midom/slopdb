@@ -379,3 +379,55 @@ func TestRangeEstimateOverlappingFilesAndPageSizes(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRangeEstimateMixedLZ4Formats(t *testing.T) {
+	options := pageTestOptions()
+	options.CompressionType = LZ4Compression
+	options.PageSize = 32 << 10
+	tree := openEstimateTree(t, t.TempDir(), options)
+	output, err := tree.newTableOutput(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = output.Close() })
+	large := bytes.Repeat([]byte("new "), 9<<10)
+	small := bytes.Repeat([]byte("old "), 4<<10)
+	if err := output.Add(InternalKey{UserKey: []byte("a"), OpType: kTypeValue}, large); err != nil {
+		t.Fatal(err)
+	}
+	if err := output.Add(InternalKey{UserKey: []byte("z"), OpType: kTypeValue}, small); err != nil {
+		t.Fatal(err)
+	}
+	writeLegacyLZ4TestBlock(t, output.SSTableWriter)
+	meta, err := tree.finishTableOutput(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree.mu.Lock()
+	err = tree.installCompactionToLevelLocked(nil, []*FileMetaData{meta}, 0)
+	tree.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		ctx := context.Background()
+		for _, tc := range []struct {
+			lower, upper []byte
+			valueBytes   int
+		}{
+			{[]byte("a"), []byte("b"), len(large)},
+			{[]byte("z"), []byte("zz"), len(small)},
+		} {
+			got, err := tree.EstimateRange(ctx, tc.lower, tc.upper, math.MaxUint64)
+			if err != nil || got.Rows != 1 || got.ValueBytes != int64(tc.valueBytes) || got.DiskBytes <= 0 {
+				t.Fatalf("estimate %s: %+v %v", tc.lower, got, err)
+			}
+		}
+	}
+	check()
+	if err := tree.CompactRange(); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}

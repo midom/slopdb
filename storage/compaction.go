@@ -275,8 +275,8 @@ func (l *LSMTree) buildCompactionOutput(inputs []*FileMetaData, oldest uint64, l
 					return output, err
 				}
 			}
-			value := it.Value()
-			if err := writer.Add(key, value); err != nil {
+			// Add copies the value before advancing releases or reuses its block.
+			if err := writer.Add(key, it.value); err != nil {
 				return output, err
 			}
 		}

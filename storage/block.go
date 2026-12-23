@@ -109,7 +109,7 @@ func (r *BlockReader) release() {
 	if r != nil && r.arena != nil {
 		r.arena.release(r.arenaOffset)
 	} else if r != nil && r.decodeBuffer != nil {
-		blockDecodeBuffers.Put(r.decodeBuffer)
+		putBlockDecodeBuffer(r.decodeBuffer)
 		r.decodeBuffer = nil
 	}
 	if r != nil && r.pooled {

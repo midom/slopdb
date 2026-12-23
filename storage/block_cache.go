@@ -242,7 +242,7 @@ func (c *blockCache) addReader(key blockCacheKey, reader *BlockReader) {
 	}
 	reader.data = stored
 	if reader.decodeBuffer != nil {
-		blockDecodeBuffers.Put(reader.decodeBuffer)
+		putBlockDecodeBuffer(reader.decodeBuffer)
 		reader.decodeBuffer = nil
 	}
 	reader.arena, reader.arenaOffset = s.arena, off

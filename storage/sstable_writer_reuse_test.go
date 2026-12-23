@@ -2,10 +2,15 @@ package storage
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"math/rand"
 	"path/filepath"
 	"testing"
+
+	"github.com/pierrec/lz4/v4"
 )
 
 func TestSSTableWriterReusesBuffersWithoutAliasing(t *testing.T) {
@@ -108,4 +113,223 @@ func TestBloomPrehashedEncodingCompatibility(t *testing.T) {
 			t.Fatalf("false negative for %x", key)
 		}
 	}
+}
+
+// Write a v4 frame block using the old writer settings and the same SSTable
+// trailer. The ordinary Finish path writes the index, metadata and footer.
+func writeLegacyLZ4TestBlock(t *testing.T, w *SSTableWriter) {
+	t.Helper()
+	var frame bytes.Buffer
+	encoder := lz4.NewWriter(&frame)
+	if err := encoder.Apply(lz4.BlockSizeOption(lz4.Block64Kb), lz4.ConcurrencyOption(1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := encoder.Write(w.curBlock.finishRaw()); err != nil {
+		t.Fatal(err)
+	}
+	if err := encoder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	block := lz4TestSSTableBlock(frame.Bytes(), kLZ4Compression)
+	handle := BlockHandle{Offset: w.offset, Size: uint64(len(block))}
+	if _, err := w.writer.Write(block); err != nil {
+		t.Fatal(err)
+	}
+	w.offset += handle.Size
+	w.dataBlocks = append(w.dataBlocks, handle)
+	w.indexBlock.Add(bytes.Clone(w.prevKey), EncodeBlockHandle(handle))
+	w.curBlock.reset()
+}
+
+func lz4TestSSTableBlock(payload []byte, codec byte) []byte {
+	block := binary.LittleEndian.AppendUint32(bytes.Clone(payload), crc32.ChecksumIEEE(payload))
+	return append(block, codec)
+}
+
+func TestSSTableLZ4BlockFormats(t *testing.T) {
+	options := DefaultOptions()
+	options.CompressionType = LZ4Compression
+	options.PageSize = 32 << 10
+	path := filepath.Join(t.TempDir(), "mixed.sst")
+	w, err := NewSSTableWriter(path, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	values := [][]byte{bytes.Repeat([]byte("text"), 9<<10), make([]byte, 34<<10), bytes.Repeat([]byte("frame"), 4000)}
+	_, _ = rand.New(rand.NewSource(21)).Read(values[1])
+	keys := [][]byte{[]byte("new"), []byte("raw"), []byte("v4")}
+	for i, key := range keys {
+		if err := w.Add(InternalKey{UserKey: key, SeqNum: 1, OpType: kTypeValue}, values[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLegacyLZ4TestBlock(t, w)
+	if _, err := w.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := OpenSSTable(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	tags := []byte{kLZ4BlockCompression, kNoCompression, kLZ4Compression}
+	if len(w.dataBlocks) != len(tags) {
+		t.Fatalf("table has %d blocks, want %d", len(w.dataBlocks), len(tags))
+	}
+	for i, handle := range w.dataBlocks {
+		var tag [1]byte
+		if _, err := r.file.ReadAt(tag[:], int64(handle.Offset+handle.Size-1)); err != nil || tag[0] != tags[i] {
+			t.Fatalf("block %d: tag %d, want %d (%v)", i, tag[0], tags[i], err)
+		}
+		value, found, err := r.Get(keys[i])
+		if err != nil || !found || !bytes.Equal(value, values[i]) {
+			t.Fatalf("block %d: point read found=%v err=%v", i, found, err)
+		}
+	}
+	first := w.dataBlocks[0]
+	block, err := r.loadBlockReaderMode(first.Offset, first.Size, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reused := block.decodeBuffer != nil && len(*block.decodeBuffer) == pooledLZ4DecodeBytes
+	block.release()
+	if !reused {
+		t.Fatal("32 KiB LZ4 page did not use pooled decode scratch")
+	}
+	it := r.NewIterator()
+	defer it.Close()
+	var saved []byte
+	for i, key := range keys {
+		if !it.Valid() || !bytes.Equal(it.Key().UserKey, key) || !bytes.Equal(it.Value(), values[i]) {
+			t.Fatalf("iterator block %d: %v", i, it.Err())
+		}
+		if i == 0 {
+			saved = it.Value()
+		}
+		it.Next()
+	}
+	if it.Valid() || it.Err() != nil || !bytes.Equal(saved, values[0]) {
+		t.Fatalf("iterator tail or retained value differs: %v", it.Err())
+	}
+}
+
+func TestSSTableLZ4RawDecodeBoundsAndReuse(t *testing.T) {
+	raw := bytes.Repeat([]byte("0123456789abcdef"), 2048)
+	compressor := new(lz4.Compressor)
+	scratch := make([]byte, len(raw))
+	destination := make([]byte, len(raw))
+	payload := encodeLZ4RawBlock(compressor, raw, scratch)
+	header := binary.AppendUvarint(nil, uint64(len(raw)))
+	if len(payload) == 0 || !bytes.HasPrefix(payload, header) {
+		t.Fatal("missing compressed payload or length header")
+	}
+	r := new(SSTableReader)
+	encoded := lz4TestSSTableBlock(payload, kLZ4BlockCompression)
+	decoded, err := r.readRawBlockInto(encoded, destination[:0])
+	if err != nil || !bytes.Equal(decoded, raw) || &decoded[0] != &destination[0] {
+		t.Fatal("decoding did not reuse the destination", err)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		compressed := encodeLZ4RawBlock(compressor, raw, scratch)
+		if _, err := decodeLZ4RawBlockInto(compressed, destination[:0]); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm raw LZ4 codec allocated %g times", allocs)
+	}
+	invalid := [][]byte{
+		nil,
+		{0x80},
+		binary.AppendUvarint(nil, uint64(MaxPageSize)+1),
+		append(binary.AppendUvarint(nil, uint64(MaxPageSize)+1), 0),
+		{0, 1},
+		header,
+		append(binary.AppendUvarint(nil, uint64(len(raw)+1)), payload[len(header):]...),
+		payload[:len(payload)-3],
+	}
+	for i, corrupt := range invalid {
+		if _, err := r.readRawBlockInto(lz4TestSSTableBlock(corrupt, kLZ4BlockCompression), destination); err == nil {
+			t.Fatalf("accepted malformed LZ4 payload %d", i)
+		}
+	}
+	encoded[0] ^= 1
+	if _, err := r.readRawBlockInto(encoded, destination); err == nil {
+		t.Fatal("accepted damaged payload with stale SSTable CRC")
+	}
+}
+
+func BenchmarkSSTableLZ4BlockWriteRead(b *testing.B) {
+	const size = 32 << 10
+	raw := make([]byte, size)
+	rng := rand.New(rand.NewSource(42))
+	// Combine repeated text and high-entropy fields, as on a data page.
+	for off := 0; off < len(raw); off += 256 {
+		chunk := raw[off : off+256]
+		copy(chunk, bytes.Repeat([]byte("A compact data page with repeated text. "), 8))
+		_, _ = rng.Read(chunk[160:])
+	}
+	b.Run("raw/write", func(b *testing.B) {
+		compressor := new(lz4.Compressor)
+		destination := make([]byte, size)
+		b.SetBytes(size)
+		b.ReportAllocs()
+		for b.Loop() {
+			if len(encodeLZ4RawBlock(compressor, raw, destination)) == 0 {
+				b.Fatal("fixture is not compressible")
+			}
+		}
+	})
+	b.Run("raw/read", func(b *testing.B) {
+		payload := encodeLZ4RawBlock(new(lz4.Compressor), raw, nil)
+		destination := make([]byte, size)
+		b.SetBytes(size)
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := decodeLZ4RawBlockInto(payload, destination); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	frameWriter := func(b *testing.B) *lz4.Writer {
+		writer := lz4.NewWriter(nil)
+		if err := writer.Apply(lz4.BlockSizeOption(lz4.Block64Kb), lz4.ConcurrencyOption(1)); err != nil {
+			b.Fatal(err)
+		}
+		return writer
+	}
+	writeFrame := func(b *testing.B, writer *lz4.Writer) []byte {
+		var compressed bytes.Buffer
+		writer.Reset(&compressed)
+		if _, err := writer.Write(raw); err != nil {
+			b.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			b.Fatal(err)
+		}
+		return compressed.Bytes()
+	}
+	b.Run("frame/write", func(b *testing.B) {
+		writer := frameWriter(b)
+		b.SetBytes(size)
+		b.ReportAllocs()
+		for b.Loop() {
+			writeFrame(b, writer)
+		}
+	})
+	b.Run("frame/read", func(b *testing.B) {
+		payload := writeFrame(b, frameWriter(b))
+		reader := lz4.NewReader(nil)
+		b.SetBytes(size)
+		b.ReportAllocs()
+		for b.Loop() {
+			reader.Reset(bytes.NewReader(payload))
+			if out, err := io.ReadAll(reader); err != nil || len(out) != size {
+				b.Fatal("invalid frame", err)
+			}
+		}
+	})
 }

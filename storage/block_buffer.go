@@ -1,8 +1,12 @@
 package storage
 
-import "sync"
+import (
+	"encoding/binary"
+	"sync"
+)
 
 const pooledBlockReadBytes = 8 << 10
+const pooledLZ4DecodeBytes = 64 << 10
 
 // Encoded input and private decode output use separate bounded pools. Cache
 // admission copies output to owned heap storage or an arena before returning
@@ -10,10 +14,24 @@ const pooledBlockReadBytes = 8 << 10
 // use an owned Go buffer. Pools own no external resources and may be collected.
 type blockReadBuffer [pooledBlockReadBytes]byte
 
-type blockDecodeBuffer [pooledBlockReadBytes]byte
+type blockDecodeBuffer []byte
 
 var blockReadBuffers = sync.Pool{New: func() any { return new(blockReadBuffer) }}
-var blockDecodeBuffers = sync.Pool{New: func() any { return new(blockDecodeBuffer) }}
+var blockDecodeBuffers = sync.Pool{New: func() any { return newBlockDecodeBuffer(pooledBlockReadBytes) }}
+var lz4DecodeBuffers = sync.Pool{New: func() any { return newBlockDecodeBuffer(pooledLZ4DecodeBytes) }}
+
+func newBlockDecodeBuffer(size int) *blockDecodeBuffer {
+	buffer := make(blockDecodeBuffer, size)
+	return &buffer
+}
+
+func putBlockDecodeBuffer(buffer *blockDecodeBuffer) {
+	if len(*buffer) == pooledLZ4DecodeBytes {
+		lz4DecodeBuffers.Put(buffer)
+	} else {
+		blockDecodeBuffers.Put(buffer)
+	}
+}
 
 func (r *SSTableReader) readBlockBytes(offset, size uint64) ([]byte, *blockDecodeBuffer, error) {
 	var counters *blockCacheShard
@@ -46,19 +64,32 @@ func (r *SSTableReader) readBlockBytes(offset, size uint64) ([]byte, *blockDecod
 	}
 	var decoded *blockDecodeBuffer
 	var destination []byte
-	if size <= pooledBlockReadBytes {
+	// Derive LZ4 scratch size from the decoded length, since a small stored
+	// block can expand past the ordinary pool. Only borrow up to one 64 KiB
+	// buffer on this unverified hint; the decoder validates CRC and lengths.
+	if len(data) >= 5 && data[len(data)-1] == kLZ4BlockCompression {
+		rawSize, _ := binary.Uvarint(data[:len(data)-5])
+		switch {
+		case rawSize <= pooledBlockReadBytes:
+			decoded = blockDecodeBuffers.Get().(*blockDecodeBuffer)
+		case rawSize <= pooledLZ4DecodeBytes:
+			decoded = lz4DecodeBuffers.Get().(*blockDecodeBuffer)
+		}
+	} else if size <= pooledBlockReadBytes {
 		decoded = blockDecodeBuffers.Get().(*blockDecodeBuffer)
-		destination = decoded[:]
+	}
+	if decoded != nil {
+		destination = *decoded
 	}
 	block, err := r.readRawBlockInto(data, destination)
 	if err != nil {
 		if decoded != nil {
-			blockDecodeBuffers.Put(decoded)
+			putBlockDecodeBuffer(decoded)
 		}
 		return nil, nil, err
 	}
-	if decoded != nil && (len(block) == 0 || &block[0] != &decoded[0]) {
-		blockDecodeBuffers.Put(decoded)
+	if decoded != nil && (len(block) == 0 || &block[0] != &(*decoded)[0]) {
+		putBlockDecodeBuffer(decoded)
 		decoded = nil
 	}
 	if data[len(data)-1] != kNoCompression {

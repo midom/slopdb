@@ -94,6 +94,9 @@ rows larger than the target remain readable but cannot extend compression
 history beyond the configured window. Existing files using the previous 8 MiB
 setting remain readable. Auto compression leaves L0 files uncompressed and uses
 Zstd in L1-L6. Gzip and LZ4 keep their format-specific shorter history limits.
+New LZ4 SSTable pages use raw LZ4 blocks protected by the SSTable CRC.
+Existing LZ4 frame pages remain readable. Pages that would grow under LZ4 or
+exceed the 64 MiB raw LZ4 decode limit are stored uncompressed.
 
 Permanent tests check the actual frame headers for 4 KiB, 16 KiB, 64 KiB, 1 MiB
 and 2 MiB targets, including oversized rows, the codec minimum and legacy odd
