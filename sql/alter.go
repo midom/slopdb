@@ -760,6 +760,7 @@ func (s *Schema) addConstraintIndex(info *TableInfo, c *ConstraintDef) error {
 	if idx.hasPrefixes() {
 		idx.PrefixEncoding = 1
 	}
+	idx.setNewKeyEncoding(info.Columns)
 	s.bindIndexCollation(idx)
 	idx.ID = id
 	idx.Auto = true

@@ -55,14 +55,14 @@ func accessRangeIntervals(start []byte, column string, info *TableInfo, idx *Ind
 		colMode := idx.columnCollation(column)
 		if colMode != "" && colMode != BinaryCollation {
 			band := []byte{3}
-			if len(idx.columnNames()) > 1 || idx.hasPrefixes() {
+			if idx.hexComponents() {
 				band = []byte(hex.EncodeToString(band))
 			}
 			low := append(copyBytes(start), band...)
 			return []coveringInterval{{low, prefixSuccessor(low)}}, false
 		}
 	}
-	if idx == nil || (typ != ColText && typ != ColBlob) || c.upper == nil {
+	if idx == nil || idx.KeyEncoding == orderedIndexKeyEncoding || (typ != ColText && typ != ColBlob) || c.upper == nil {
 		add(low, high)
 		return intervals, exact
 	}
@@ -149,7 +149,7 @@ func accessRangeBounds(start []byte, column string, info *TableInfo, idx *IndexI
 	case ColJSON:
 		lowTag, highTag = 7, 7
 	}
-	hexEncoded := idx != nil && (len(idx.columnNames()) > 1 || idx.hasPrefixes())
+	hexEncoded := idx != nil && idx.hexComponents()
 	encodeBand := func(tag byte) []byte {
 		b := []byte{tag}
 		if hexEncoded {
@@ -160,7 +160,7 @@ func accessRangeBounds(start []byte, column string, info *TableInfo, idx *IndexI
 	band := encodeBand(lowTag)
 	low = append(copyBytes(start), band...)
 	high = prefixSuccessor(append(copyBytes(start), encodeBand(highTag)...))
-	variable := idx != nil && (typ == ColText || typ == ColBlob)
+	variable := idx != nil && idx.KeyEncoding == 0 && (typ == ColText || typ == ColBlob)
 	exact = !variable && lowTag == highTag
 	if c.lower != nil {
 		low = appendAccessValueColumn(start, *c.lower, idx, info, column)
@@ -171,12 +171,16 @@ func accessRangeBounds(start []byte, column string, info *TableInfo, idx *IndexI
 		}
 		// Old secondary REAL encodings place negative zero at the start of the
 		// type band. A negative lower bound must include it and recheck SQL values.
-		if idx != nil && typ == ColReal && c.lower.Real < 0 {
+		if idx != nil && idx.KeyEncoding == 0 && typ == ColReal && c.lower.Real < 0 && (c.upper == nil || c.upper.Real >= 0) {
 			low = append(copyBytes(start), band...)
 			exact = false
 		}
 	}
 	if c.upper != nil {
+		if idx != nil && idx.KeyEncoding == 0 && typ == ColReal && c.upper.Real < 0 && c.lower == nil {
+			// The obsolete negative-zero encoding can be inside this range.
+			exact = false
+		}
 		high = appendAccessValueColumn(start, *c.upper, idx, info, column)
 		if variable {
 			encoded := high[:len(high)-1]
@@ -186,7 +190,7 @@ func accessRangeBounds(start []byte, column string, info *TableInfo, idx *IndexI
 			// byte of the bound, even though the shorter SQL value is smaller.
 			// Include every proper prefix's delimiter band, then recheck SQL.
 			step := 1
-			if len(idx.columnNames()) > 1 || idx.hasPrefixes() {
+			if idx.hexComponents() {
 				step = 2
 			}
 			if len(encoded)-len(start)-len(band) > 64*step {
@@ -208,7 +212,7 @@ func accessRangeBounds(start []byte, column string, info *TableInfo, idx *IndexI
 }
 
 func variableIndexColumns(info *TableInfo, idx *IndexInfo) bool {
-	if idx == nil {
+	if idx == nil || idx.KeyEncoding == orderedIndexKeyEncoding {
 		return false
 	}
 	for _, name := range idx.columnNames() {

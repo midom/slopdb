@@ -43,6 +43,7 @@ type TableInfo struct {
 }
 
 type IndexInfo struct {
+	KeyEncoding      int                  `json:"key_encoding,omitempty"`
 	FullTextConfig   *FullTextConfig      `json:"fulltext_config,omitempty"`
 	columnCollations map[string]Collation `json:"-"`
 	FulltextVersion  int                  `json:"fulltext_version,omitempty"`
@@ -749,6 +750,7 @@ func (s *Schema) CreateTable(stmt *CreateTableStmt) error {
 					return err
 				}
 				idx := &IndexInfo{ID: indexID, Name: idxName, Table: name, Column: col.Name, IsUnique: true, Auto: true}
+				idx.setNewKeyEncoding(info.Columns)
 				s.bindIndexCollation(idx)
 				s.indexes[idxName] = idx
 			}
@@ -1430,34 +1432,38 @@ func (s *Schema) Explain(stmt *ExplainStmt) (*ResultSet, error) {
 				addRow("JoinAccess", 0, 0, 0, "PRIMARY", "", natural.page.alias+": probe the joined row by clustered key")
 			}
 		} else if join != nil {
-			clustered := s.planOrderedLeftJoin(inner, join)
-			ordered = clustered != nil
-			if clustered != nil {
-				addRow("JoinPlan", 0, 0, 0, join.relations[0].alias, "", "clustered order with unique LEFT JOIN keys")
+			orderedJoin := s.orderedJoin(inner, join)
+			ordered = orderedJoin != nil
+			if orderedJoin != nil {
+				addRow("JoinPlan", 0, 0, 0, join.relations[0].alias, "", "ordered driving input with unique join probes")
 			} else {
 				addRow("JoinPlan", 0, 0, 0, join.description(), "", "estimated order; selective input counts refine execution")
 			}
 			var mask uint64
 			for _, i := range join.order {
 				r := join.relations[i]
-				if clustered != nil && i == 0 {
+				if orderedJoin != nil && i == 0 {
 					seek := "SeekGE"
-					if clustered.reverse {
+					if orderedJoin.root.reverse {
 						seek = "SeekLT"
 					}
-					if len(r.paths) == 1 && len(r.paths[0].points) == 1 {
+					if len(orderedJoin.root.points) == 1 {
 						seek = "PointLookup"
 					}
-					addRow(seek, 0, 0, 0, "PRIMARY", "", r.alias+": ordered clustered input for LEFT JOIN")
+					access := "PRIMARY"
+					if orderedJoin.root.index != nil {
+						access = orderedJoin.root.index.Name
+					}
+					addRow(seek, 0, 0, 0, access, "", r.alias+": ordered input for join")
 					mask |= 1 << i
 					continue
 				}
 				var reader *joinReader
 				comment := r.alias + ": index probes or hash input chosen by cardinality"
-				if clustered != nil {
-					input := clustered.inputs[i-1]
+				if orderedJoin != nil {
+					input := orderedJoin.inputs[i-1]
 					if input.hash {
-						addRow("JoinAccess", 0, 0, 0, "HASH", "", r.alias+": hash input for ordered LEFT JOIN")
+						addRow("JoinAccess", 0, 0, 0, "HASH", "", r.alias+": hash input for ordered join")
 						mask |= 1 << i
 						continue
 					}
@@ -1549,7 +1555,7 @@ func (s *Schema) Explain(stmt *ExplainStmt) (*ResultSet, error) {
 			}
 		}
 
-		if len(inner.OrderBy) > 0 && (!ordered || hasAggregates(inner) || len(inner.GroupBy) > 0 || inner.Distinct) {
+		if len(inner.OrderBy) > 0 && (!ordered || hasAggregates(inner) || len(inner.GroupBy) > 0 || inner.Distinct && (tuple == nil || tupleDistinctColumn(inner) == "")) {
 			addRow("SorterOpen", 0, 0, 0, "", "", "")
 			addRow("SorterSort", 0, 0, 0, "", "", "")
 		}
@@ -2790,6 +2796,9 @@ func (s *Schema) loadIndexes() error {
 		if index == nil {
 			return fmt.Errorf("invalid null index metadata for %s", name)
 		}
+		if index.KeyEncoding != 0 && index.KeyEncoding != orderedIndexKeyEncoding {
+			return fmt.Errorf("unsupported key encoding %d for index %s", index.KeyEncoding, name)
+		}
 	}
 	return nil
 }
@@ -2903,6 +2912,7 @@ func (s *Schema) CreateIndex(stmt *CreateIndexStmt) error {
 	if err := validateIndexPrefixes(info.Columns, idx); err != nil {
 		return err
 	}
+	idx.setNewKeyEncoding(info.Columns)
 	s.bindIndexCollation(idx)
 	var err error
 	idx.ID, err = s.allocateObjectID()
@@ -4949,8 +4959,8 @@ func (s *Schema) selectInto(stmt *SelectStmt, dst *ResultSet) (result *ResultSet
 	if streamedGroups || streamedRead {
 		// Group output continues through the common DISTINCT/ORDER/LIMIT path.
 	} else if plan := s.makeJoinPlanIfNoWindows(stmt); plan != nil {
-		plan.clusteredOrder = s.planOrderedLeftJoin(stmt, plan)
-		orderedJoin = plan.clusteredOrder != nil
+		plan.orderedInput = s.orderedJoin(stmt, plan)
+		orderedJoin = plan.orderedInput != nil
 		orderedIndex = orderedJoin
 		expressionsReady = !stmt.SelectAll && !hasAggregates(stmt) && len(stmt.GroupBy) == 0 && stmt.Having == nil
 		for _, c := range stmt.Columns {

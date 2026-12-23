@@ -14,13 +14,14 @@ import (
 
 // Tuple access uses equality prefixes, followed by an IN list or typed range.
 // Every extracted condition is type exact; the remaining predicate still runs
-// with ordinary SQL semantics. No format changes or extra indexes are required.
+// with ordinary SQL semantics.
 type tupleConstraint struct {
 	equal, lower, upper             *Value
 	equalTerm, lowerTerm, upperTerm Expression
 	list                            []Value
 	listTerm                        Expression
 	lowerStrict, upperStrict        bool
+	likePrefixes                    []string
 }
 
 type tupleReadPlan struct {
@@ -88,7 +89,9 @@ func tupleConstraints(where Expression, table, alias string, info *TableInfo) ma
 	result := make(map[string]*tupleConstraint)
 	valid := func(name string, value Value) bool {
 		typ, ok := types[name]
-		return ok && !value.Null && value.Type == typ && (typ != ColReal || (value.Real != 0 && !math.IsNaN(value.Real)))
+		return ok && !value.Null && value.Type == typ &&
+			(typ != ColText || plainKeyEqualityValue(value)) &&
+			(typ != ColReal || (value.Real != 0 && !math.IsNaN(value.Real)))
 	}
 	constraint := func(name string) *tupleConstraint {
 		if result[name] == nil {
@@ -256,7 +259,7 @@ func tupleOrdered(stmt *SelectStmt, columns []string, constraints map[string]*tu
 		}
 		nonNull := col.NotNull
 		if c := constraints[name]; c != nil {
-			nonNull = nonNull || c.equal != nil || c.listTerm != nil || c.lower != nil || c.upper != nil
+			nonNull = nonNull || c.equal != nil || c.listTerm != nil || c.lower != nil || c.upper != nil || len(c.likePrefixes) != 0
 		}
 		if !nonNull && ((!order.Desc && order.NullsLast) || (order.Desc && order.NullsFirst)) {
 			return false, false
@@ -286,13 +289,24 @@ func buildTuplePlan(stmt *SelectStmt, info *TableInfo, idx *IndexInfo, constrain
 	}
 	plan := &tupleReadPlan{index: idx, info: info}
 	plan.ordered, plan.reverse = tupleOrdered(stmt, columns, constraints, info)
-	if idx != nil {
-		for _, name := range columns {
-			for _, column := range info.Columns {
-				if column.Name == name && column.ColType == ColReal {
-					// Legacy secondary encodings distinguish the sign of zero.
+	legacyVariable := variableIndexColumns(info, idx)
+	if legacyVariable {
+		plan.ordered, plan.reverse = false, false
+	}
+	if plan.ordered && idx != nil {
+		for _, order := range stmt.OrderBy {
+			name := coveringColumn(order.Expr.(*ColumnRefExpr).Name, info.Name, stmt.FromAlias)
+			c := constraints[name]
+			for _, col := range info.Columns {
+				if col.Name != name {
+					continue
+				}
+				if collatedTextRange(info, idx, name) || idx.prefixLength(name) > 0 ||
+					col.ColType == ColText && col.Collation != "" && col.Collation != BinaryCollation ||
+					col.ColType == ColReal && idx.KeyEncoding == 0 && !realOrderExcludesLegacyZero(c) {
 					plan.ordered, plan.reverse = false, false
 				}
+				break
 			}
 		}
 	}
@@ -339,9 +353,28 @@ func buildTuplePlan(stmt *SelectStmt, info *TableInfo, idx *IndexInfo, constrain
 	plan.uniquePoints = position == len(columns) && accessKeyUnique(idx) &&
 		len(starts) <= 256 && (!variableIndexColumns(info, idx) || len(columns) > 1)
 	bounded := position > 0
+	var likePrefixes []string
+	if idx != nil && position < len(columns) {
+		column := columns[position]
+		c := constraints[column]
+		if c != nil && len(c.likePrefixes) != 0 && len(starts) <= 1024/len(c.likePrefixes) &&
+			idx.prefixLength(column) == 0 && !collatedTextRange(info, idx, column) {
+			likePrefixes = c.likePrefixes
+			plan.score += 6
+		}
+	}
 	for _, start := range starts {
 		low, high := start, prefixSuccessor(start)
 		if position < len(columns) {
+			if len(likePrefixes) > 0 {
+				for _, prefix := range likePrefixes {
+					low := appendValue(start, NewTextValue(prefix), columns[position])
+					low = low[:len(low)-1]
+					plan.intervals = append(plan.intervals, coveringInterval{low, prefixSuccessor(low)})
+				}
+				bounded = true
+				continue
+			}
 			c := constraints[columns[position]]
 			if c != nil && (c.lower != nil || c.upper != nil) && !collatedTextRange(info, idx, columns[position]) {
 				intervals, exact := accessRangeIntervals(start, columns[position], info, idx, c)
@@ -378,14 +411,18 @@ func buildTuplePlan(stmt *SelectStmt, info *TableInfo, idx *IndexInfo, constrain
 		plan.score += 8
 	}
 	plan.residual = tupleResidual(stmt.Where, enforced)
-	if variableIndexColumns(info, idx) {
+	if legacyVariable {
 		// A delimiter following an unterminated variable value can also be
 		// a prefix of a longer value. Do not elide equality predicates or
 		// claim SQL ordering from that legacy secondary layout.
 		plan.residual = stmt.Where
-		plan.ordered, plan.reverse = false, false
 	}
 	return plan
+}
+
+func realOrderExcludesLegacyZero(c *tupleConstraint) bool {
+	return c != nil && (c.equal != nil || c.listTerm != nil ||
+		c.lower != nil && c.lower.Real > 0 || c.upper != nil && c.upper.Real < 0)
 }
 
 func (s *Schema) tuplePlan(stmt *SelectStmt, info *TableInfo) *tupleReadPlan {
@@ -402,6 +439,22 @@ func (s *Schema) tuplePlan(stmt *SelectStmt, info *TableInfo) *tupleReadPlan {
 		constraints = p.constraints(stmt)
 	} else {
 		constraints = tupleConstraints(stmt.Where, info.Name, stmt.FromAlias, info)
+	}
+	if !s.expressionMySQL() && hasLikePrefixTerm(stmt.Where) {
+		for _, term := range andTerms(stmt.Where) {
+			name, prefixes := s.likeTuplePrefix(term, info, stmt.FromAlias)
+			if len(prefixes) == 0 {
+				continue
+			}
+			constraint := constraints[name]
+			if constraint == nil {
+				constraint = &tupleConstraint{}
+				constraints[name] = constraint
+			}
+			if len(constraint.likePrefixes) == 0 || len(prefixes[0]) > len(constraint.likePrefixes[0]) {
+				constraint.likePrefixes = prefixes
+			}
+		}
 	}
 	best := buildTuplePlan(stmt, info, nil, constraints)
 	costFor := func(plan *tupleReadPlan) float64 {
@@ -472,6 +525,10 @@ func tupleSafePredicate(expr Expression) bool {
 		switch e.Op {
 		case "AND", "OR", "=", "!=", "<>", "<", ">", "<=", ">=":
 			return tupleSafePredicate(e.Left) && tupleSafePredicate(e.Right)
+		case "LIKE", "ILIKE":
+			_, column := e.Left.(*ColumnRefExpr)
+			_, literal := e.Right.(*LiteralExpr)
+			return column && literal
 		}
 	case *InListExpr:
 		if _, ok := e.Expr.(*ColumnRefExpr); !ok {
@@ -492,7 +549,7 @@ func tupleSafePredicate(expr Expression) bool {
 func compositeIndexRowKey(idx *IndexInfo, key []byte) ([]byte, error) {
 	remaining := key[len(idx.storagePrefix()):]
 	for range idx.columnNames() {
-		n := bytes.IndexByte(remaining, ':')
+		n := bytes.IndexByte(remaining, idx.componentDelimiter())
 		if n < 0 {
 			return nil, fmt.Errorf("invalid key for index %s", idx.Name)
 		}
@@ -504,10 +561,30 @@ func compositeIndexRowKey(idx *IndexInfo, key []byte) ([]byte, error) {
 	return remaining, nil
 }
 
+// A single projected column ordered by itself has adjacent duplicates. The
+// scan can count distinct output values toward LIMIT without a global set.
+func tupleDistinctColumn(stmt *SelectStmt) string {
+	if !stmt.Distinct || stmt.SelectAll || stmt.Lock != nil || stmt.trackRows ||
+		len(stmt.Columns) != 1 || len(stmt.OrderBy) != 1 {
+		return ""
+	}
+	selected, ok := stmt.Columns[0].Expr.(*ColumnRefExpr)
+	order, ordered := stmt.OrderBy[0].Expr.(*ColumnRefExpr)
+	if !ok || !ordered || stmt.Columns[0].Star {
+		return ""
+	}
+	name := coveringColumn(selected.Name, stmt.From, stmt.FromAlias)
+	if name == coveringColumn(order.Name, stmt.From, stmt.FromAlias) {
+		return selected.Name
+	}
+	return ""
+}
+
 func (s *Schema) tupleRows(stmt *SelectStmt, plan *tupleReadPlan, trackKeys bool) ([]map[string]Value, [][]string, bool, error) {
 	var rows []map[string]Value
 	var keys [][]string
-	simple := !hasAggregates(stmt) && len(stmt.GroupBy) == 0 && stmt.Having == nil && !stmt.Distinct && !stmt.trackRows
+	distinctColumn := tupleDistinctColumn(stmt)
+	simple := !hasAggregates(stmt) && len(stmt.GroupBy) == 0 && stmt.Having == nil && (!stmt.Distinct || distinctColumn != "") && !stmt.trackRows
 	ordered := plan.ordered && simple
 	limit := int64(-1)
 	if !stmt.CalcFoundRows && ordered && tupleSafePredicate(stmt.Where) && stmt.Limit >= 0 && stmt.Offset >= 0 {
@@ -529,6 +606,7 @@ func (s *Schema) tupleRows(stmt *SelectStmt, plan *tupleReadPlan, trackKeys bool
 	if variableIndexColumns(plan.info, plan.index) && len(plan.intervals) > 1 {
 		seen = make(map[string]bool)
 	}
+	var lastDistinct []byte
 	accept := func(data, key []byte, info *TableInfo) error {
 		if err := s.checkInterrupt(); err != nil {
 			return err
@@ -570,16 +648,39 @@ func (s *Schema) tupleRows(stmt *SelectStmt, plan *tupleReadPlan, trackKeys bool
 				return err
 			}
 		}
+		if ordered && distinctColumn != "" {
+			identity := s.valueIdentity(row[distinctColumn])
+			if bytes.Equal(lastDistinct, identity) {
+				return nil
+			}
+			lastDistinct = identity
+		}
 		rows = append(rows, row)
 		if trackKeys {
 			keys = append(keys, []string{string(key)})
 		}
 		return nil
 	}
+	err := s.walkTupleData(plan, func(data, key []byte, info *TableInfo) error {
+		if err := accept(data, key, info); err != nil {
+			return err
+		}
+		if limit >= 0 && int64(len(rows)) >= limit {
+			return errAccessStop
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errAccessStop) {
+		return nil, nil, false, err
+	}
+	return rows, keys, ordered, nil
+}
+
+func (s *Schema) walkTupleData(plan *tupleReadPlan, visit func(data, key []byte, info *TableInfo) error) error {
 	if plan.points != nil {
 		values, err := s.schemaMultiGet(plan.points)
 		if err != nil {
-			return nil, nil, false, err
+			return err
 		}
 		for position := range plan.points {
 			i := position
@@ -587,15 +688,12 @@ func (s *Schema) tupleRows(stmt *SelectStmt, plan *tupleReadPlan, trackKeys bool
 				i = len(plan.points) - 1 - position
 			}
 			if values[i].Found {
-				if err := accept(values[i].Value, plan.points[i], plan.info); err != nil {
-					return nil, nil, false, err
+				if err := visit(values[i].Value, plan.points[i], plan.info); err != nil {
+					return err
 				}
 			}
-			if limit >= 0 && int64(len(rows)) >= limit {
-				break
-			}
 		}
-		return rows, keys, ordered, nil
+		return nil
 	}
 	for position := range plan.intervals {
 		i := position
@@ -632,11 +730,8 @@ func (s *Schema) tupleRows(stmt *SelectStmt, plan *tupleReadPlan, trackKeys bool
 						}
 					}
 				}
-				if err := accept(data, key, payloadInfo); err != nil {
+				if err := visit(data, key, payloadInfo); err != nil {
 					return err
-				}
-				if limit >= 0 && int64(len(rows)) >= limit {
-					break
 				}
 				if plan.reverse {
 					it.Prev()
@@ -647,13 +742,10 @@ func (s *Schema) tupleRows(stmt *SelectStmt, plan *tupleReadPlan, trackKeys bool
 			return storage.IteratorError(it)
 		}()
 		if err != nil {
-			return nil, nil, false, err
-		}
-		if limit >= 0 && int64(len(rows)) >= limit {
-			break
+			return err
 		}
 	}
-	return rows, keys, ordered, nil
+	return nil
 }
 
 func (p *tupleReadPlan) description() string {

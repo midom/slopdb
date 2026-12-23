@@ -103,6 +103,8 @@ func (s *Schema) upgradePrefixIndexes() error {
 			if info == nil {
 				return fmt.Errorf("prefix index %s has no table", name)
 			}
+			// Rebuild old prefix definitions in the supported truncated layout.
+			idx.KeyEncoding = 0
 			prefix := []byte(info.storagePrefix(info.Name))
 			it := s.newRangeIterator(prefix, prefixSuccessor(prefix), false)
 			var entries []storage.Mutation

@@ -32,18 +32,18 @@ type joinPredicate struct {
 	stage int
 }
 type joinPlan struct {
-	relations      []*joinRelation
-	edges          []joinEdge
-	predicates     []joinPredicate
-	owners         map[string]int
-	firstOwner     map[string]int
-	order          []int
-	fixed          bool
-	mysql          bool
-	collated       bool
-	where          Expression
-	keyDomains     map[string]float64
-	clusteredOrder *orderedLeftJoin
+	relations    []*joinRelation
+	edges        []joinEdge
+	predicates   []joinPredicate
+	owners       map[string]int
+	firstOwner   map[string]int
+	order        []int
+	fixed        bool
+	mysql        bool
+	collated     bool
+	where        Expression
+	keyDomains   map[string]float64
+	orderedInput *orderedJoinPlan
 }
 
 func (s *Schema) expressionDependencies(expr Expression) ([]string, bool) {
@@ -754,7 +754,7 @@ func (s *Schema) readerRows(reader *joinReader, left map[string]Value) ([]map[st
 // Reuse one joined row while walking index probes/hash buckets. Only final
 // result rows or group accumulators are retained, rather than every join stage.
 func (s *Schema) walkJoinPlan(p *joinPlan, visit func(map[string]Value) error) error {
-	ordered := p.clusteredOrder
+	ordered := p.orderedInput
 	if ordered == nil {
 		if err := s.refineJoinOrder(p); err != nil {
 			return err
@@ -795,7 +795,7 @@ func (s *Schema) refineJoinOrder(p *joinPlan) error {
 }
 
 func (s *Schema) walkJoinInputs(p *joinPlan, visit func(map[string]Value) error) error {
-	ordered := p.clusteredOrder
+	ordered := p.orderedInput
 	row := make(map[string]Value)
 	readers := make([]*joinReader, len(p.order))
 	qualifiedNames := make([]map[string]string, len(p.order))
@@ -1005,7 +1005,7 @@ func (s *Schema) walkJoinInputs(p *joinPlan, visit func(map[string]Value) error)
 			// The first input is traversed once, so retaining one map per fact
 			// row only wastes memory. Nested probes finish before scratch moves.
 			if ordered != nil {
-				err = s.walkOrderedJoinInput(r, ordered, acceptCandidate)
+				err = s.walkOrderedJoinInput(r, ordered.root, acceptCandidate)
 			} else {
 				err = s.walkJoinRelation(r, acceptCandidate)
 			}

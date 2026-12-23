@@ -72,18 +72,6 @@ func (s *Schema) likePrimaryIntervals(where Expression, info *TableInfo, alias s
 		return nil
 	}
 	name := info.PKColumns[0]
-	var col ColumnDef
-	for _, candidate := range info.Columns {
-		if candidate.Name == name {
-			col = candidate
-			break
-		}
-	}
-	collation := info.columnCollation(name)
-	if col.ColType != ColText || len(col.EnumValues) != 0 ||
-		(!col.Binary || col.Collation != "") && collation != "" && collation != BinaryCollation {
-		return nil
-	}
 	branches, ok := accessBranches(where)
 	if !ok {
 		return nil
@@ -93,18 +81,8 @@ func (s *Schema) likePrimaryIntervals(where Expression, info *TableInfo, alias s
 	for _, branch := range branches {
 		var prefixes []string
 		for _, term := range andTerms(branch) {
-			predicate, ok := term.(*BinaryExpr)
-			if !ok || predicate.Op != "LIKE" && predicate.Op != "ILIKE" {
-				continue
-			}
-			ref, refOK := predicate.Left.(*ColumnRefExpr)
-			pattern, patOK := predicate.Right.(*LiteralExpr)
-			if !refOK || coveringColumn(ref.Name, info.Name, alias) != name || !patOK ||
-				pattern.Value.Type != ColText || !plainKeyEqualityValue(pattern.Value) {
-				continue
-			}
-			p := compileLikeMode(pattern.Value.Text, predicate.Escape, s.PostgresMode() && predicate.Op == "LIKE")
-			if next := p.literalPrefixes(); len(next) > 0 && (len(prefixes) == 0 || len(next[0]) > len(prefixes[0])) {
+			column, next := s.likeTuplePrefix(term, info, alias)
+			if column == name && len(next) > 0 && (len(prefixes) == 0 || len(next[0]) > len(prefixes[0])) {
 				prefixes = next
 			}
 		}
@@ -118,6 +96,31 @@ func (s *Schema) likePrimaryIntervals(where Expression, info *TableInfo, alias s
 		}
 	}
 	return normalizeAccessIntervals(intervals)
+}
+
+func (s *Schema) likeTuplePrefix(expr Expression, info *TableInfo, alias string) (string, []string) {
+	b, ok := expr.(*BinaryExpr)
+	if !ok || b.Op != "LIKE" && b.Op != "ILIKE" {
+		return "", nil
+	}
+	ref, refOK := b.Left.(*ColumnRefExpr)
+	pattern, patOK := b.Right.(*LiteralExpr)
+	if !refOK || !patOK || pattern.Value.Type != ColText || !plainKeyEqualityValue(pattern.Value) {
+		return "", nil
+	}
+	name := coveringColumn(ref.Name, info.Name, alias)
+	for _, col := range info.Columns {
+		if col.Name != name || col.ColType != ColText || len(col.EnumValues) != 0 {
+			continue
+		}
+		mode := info.columnCollation(name)
+		if mode != "" && mode != BinaryCollation && (!col.Binary || col.Collation != "") {
+			break
+		}
+		compiled := compileLikeMode(pattern.Value.Text, b.Escape, s.PostgresMode() && b.Op == "LIKE")
+		return name, compiled.literalPrefixes()
+	}
+	return "", nil
 }
 
 func hasLikePrefixTerm(expr Expression) bool {

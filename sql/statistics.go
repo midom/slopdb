@@ -403,6 +403,20 @@ func (s *Schema) accessEstimate(info *TableInfo, idx *IndexInfo, constraints map
 			f *= clampSelectivity(sum)
 			continue
 		}
+		if idx != nil && len(b.likePrefixes) > 0 && idx.prefixLength(name) == 0 &&
+			!collatedTextRange(info, idx, name) && len(c.Histogram) > 0 {
+			var matched int
+			for _, sample := range c.Histogram {
+				for _, prefix := range b.likePrefixes {
+					if strings.HasPrefix(Value(sample).Text, prefix) {
+						matched++
+						break
+					}
+				}
+			}
+			f *= (1 - c.NullFraction) * float64(matched) / float64(len(c.Histogram))
+			break
+		}
 		low, high := 0.0, 1-c.NullFraction
 		if b.lower != nil {
 			op := "<"

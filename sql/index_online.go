@@ -184,6 +184,7 @@ func (s *Schema) StartOnlineIndex(stmt *CreateIndexStmt) (*OnlineIndexBuild, err
 		disk.close()
 		return nil, err
 	}
+	idx.setNewKeyEncoding(info.Columns)
 	s.bindIndexCollation(idx)
 	b := &OnlineIndexBuild{root: root, idx: idx, info: info, disk: disk, log: log}
 	// Reserve the ID and a cleanup marker durably before any invisible entries

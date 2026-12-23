@@ -1,16 +1,15 @@
 package sql
 
 import (
+	"math"
 	"strings"
-
-	"slopdb/storage"
 )
 
-type orderedLeftJoin struct {
-	limit   int64
-	offset  int64
-	reverse bool
-	inputs  []orderedJoinInput
+type orderedJoinPlan struct {
+	limit  int64
+	offset int64
+	root   *tupleReadPlan
+	inputs []orderedJoinInput
 }
 
 type orderedJoinInput struct {
@@ -18,24 +17,24 @@ type orderedJoinInput struct {
 	hash   bool
 }
 
-// A clustered scan supplies the requested order when it is a prefix of the
-// preserved input's primary key. Complete unique probes bound each LEFT JOIN
-// to one result per incoming row, including the NULL-extended result.
-func (s *Schema) planOrderedLeftJoin(stmt *SelectStmt, p *joinPlan) *orderedLeftJoin {
-	if !p.fixed || len(stmt.OrderBy) == 0 || stmt.CalcFoundRows ||
+// Ordered access to the first relation allows unique probes to produce the
+// requested window without sorting or reading the remaining driving rows.
+func (s *Schema) orderedJoin(stmt *SelectStmt, p *joinPlan) *orderedJoinPlan {
+	if len(stmt.OrderBy) == 0 || stmt.CalcFoundRows ||
 		stmt.Distinct || len(stmt.GroupBy) != 0 || stmt.Having != nil || hasAggregates(stmt) || hasWindows(stmt) ||
 		!safeOuterJoinCondition(stmt.Where, p.owners) {
 		return nil
 	}
-	root := p.relations[0]
-	ordered, reverse := tupleOrdered(stmt, root.info.PKColumns, nil, root.info)
-	if !ordered {
-		return nil
+	unlimited := stmt.Limit < 0 && stmt.LimitParam == 0
+	if unlimited && !p.fixed {
+		return nil // Keep cost-based join reordering for unlimited inner joins.
 	}
 	for _, order := range stmt.OrderBy {
-		ref := order.Expr.(*ColumnRefExpr)
-		if owner, ok := p.owners[ref.Name]; !ok || owner != 0 ||
-			!integerJoinColumn(root.info, coveringColumn(ref.Name, root.table, root.alias)) {
+		ref, ok := order.Expr.(*ColumnRefExpr)
+		if !ok {
+			return nil
+		}
+		if owner, ok := p.owners[ref.Name]; !ok || owner != 0 {
 			return nil
 		}
 	}
@@ -44,17 +43,12 @@ func (s *Schema) planOrderedLeftJoin(stmt *SelectStmt, p *joinPlan) *orderedLeft
 			return nil
 		}
 	}
-	// Keep existing selective access when it cannot supply clustered order.
-	if len(root.paths) > 1 || len(root.paths) == 1 &&
-		(root.paths[0].index != nil || len(root.paths[0].points) > 1 || len(root.paths[0].intervals) > 1) {
-		return nil
-	}
 
-	plan := &orderedLeftJoin{limit: stmt.Limit, offset: stmt.Offset, reverse: reverse}
-	unlimited := stmt.Limit < 0 && stmt.LimitParam == 0
+	root := p.relations[0]
+	plan := &orderedJoinPlan{limit: stmt.Limit, offset: stmt.Offset}
 	var mask uint64 = 1
 	for i, join := range stmt.Joins {
-		if join.Type != "LEFT" || !safeOuterJoinCondition(join.On, p.owners) {
+		if join.Type != "LEFT" && join.Type != "INNER" && join.Type != "" || !safeOuterJoinCondition(join.On, p.owners) {
 			return nil
 		}
 		relation := p.relations[i+1]
@@ -73,11 +67,40 @@ func (s *Schema) planOrderedLeftJoin(stmt *SelectStmt, p *joinPlan) *orderedLeft
 		if !reader.unique {
 			return nil
 		}
-		// The clustered input determines output order. An unlimited join
+		// The driving input determines output order. An unlimited join
 		// can build a hash table on the right without disturbing that order.
 		hash := unlimited && p.preferHashJoin(i+1, mask, root.count, reader)
 		plan.inputs = append(plan.inputs, orderedJoinInput{reader: reader, hash: hash})
 		mask |= 1 << (i + 1)
+	}
+	// Choose access for the driving table alone. SQL aliases in the original
+	// projection still participate in resolving ORDER BY.
+	drive := *stmt
+	drive.Joins = nil
+	drive.prepared = nil
+	filter := root.filter
+	if p.fixed {
+		filter = s.relationPredicate(stmt.Where, 0, p.owners)
+	}
+	drive.Where = bareRelationPredicate(filter, 0, p.owners)
+	if drive.Limit < 0 {
+		drive.Limit = math.MaxInt64
+	}
+	if key, point := s.primaryKeyLookup(drive.Where, root.table, root.info); point {
+		plan.root = &tupleReadPlan{info: root.info, points: [][]byte{key}, residual: drive.Where, ordered: true}
+	} else {
+		plan.root = s.tuplePlan(&drive, root.info)
+		if plan.root == nil || !plan.root.ordered {
+			return nil
+		}
+		// The join also needs columns used only by ON and by subsequent probes.
+		plan.root.covered = false
+		plan.root.residual = drive.Where
+	}
+	// Only change the chosen join order after proving that every probe works
+	// in declaration order. The fallback can still reorder inner joins.
+	for i := range p.order {
+		p.order[i] = i
 	}
 	return plan
 }
@@ -105,33 +128,23 @@ func orderedJoinProjection(expr Expression, owners map[string]int) bool {
 	return safeOuterJoinCondition(expr, owners)
 }
 
-func (s *Schema) walkOrderedJoinInput(root *joinRelation, plan *orderedLeftJoin, visit func(map[string]Value) error) error {
-	prefix := []byte(root.info.storagePrefix(root.table))
-	bounds := coveringInterval{prefix, prefixSuccessor(prefix)}
-	if len(root.paths) != 0 {
-		path := root.paths[0]
-		if path.points != nil || len(path.intervals) == 0 {
-			return s.walkAccess(root.info, root.needed, root.paths, visit)
-		}
-		bounds = path.intervals[0]
-	}
+func (s *Schema) walkOrderedJoinInput(root *joinRelation, plan *tupleReadPlan, visit func(map[string]Value) error) error {
 	columns := make([]scanColumn, len(root.info.Columns))
 	for i, column := range root.info.Columns {
 		columns[i] = scanColumn{name: column.Name, needed: root.needed[column.Name], definition: column}
 	}
 	row := make(map[string]Value, len(root.needed))
-	it := s.newBorrowedRangeIterator(bounds.lower, bounds.upper, plan.reverse)
-	defer it.Close()
-	for it.Valid() {
-		decodeScanRow(it.Value(), columns, row)
-		if err := visit(row); err != nil {
+	return s.walkTupleData(plan, func(data, _ []byte, _ *TableInfo) error {
+		if err := s.checkInterrupt(); err != nil {
 			return err
 		}
-		if plan.reverse {
-			it.Prev()
-		} else {
-			it.Next()
+		decodeScanRow(data, columns, row)
+		if plan.residual != nil {
+			ok, err := s.evalCondition(plan.residual, row)
+			if err != nil || !ok {
+				return err
+			}
 		}
-	}
-	return storage.IteratorError(it)
+		return visit(row)
+	})
 }

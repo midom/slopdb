@@ -143,6 +143,7 @@ func (s *Schema) prepareInlineIndexes(table string, stmt *CreateTableStmt) ([]*I
 		if err := validateIndexPrefixes(stmt.Columns, idx); err != nil {
 			return nil, err
 		}
+		idx.setNewKeyEncoding(stmt.Columns)
 		indexes = append(indexes, idx)
 	}
 	return indexes, nil
@@ -231,47 +232,67 @@ func equalIndexValues(a, b []Value) bool {
 	return true
 }
 
-// Keep the existing single-column key format. Composite components are hex
-// encoded so embedded separators and binary values cannot change tuple boundaries.
+const orderedIndexKeyEncoding = 1
+
+// Ordered keys put a NUL after each hex-encoded component. NUL sorts
+// before any hex digit, so a value sorts before every extension of itself.
+func (idx *IndexInfo) setNewKeyEncoding(columns []ColumnDef) {
+	if idx.Fulltext || idx.hasPrefixes() {
+		return
+	}
+	for _, name := range idx.columnNames() {
+		for _, col := range columns {
+			if col.Name == name && (col.ColType == ColText || col.ColType == ColBlob || col.ColType == ColReal) {
+				idx.KeyEncoding = orderedIndexKeyEncoding
+				return
+			}
+		}
+	}
+}
+
+func (idx *IndexInfo) hexComponents() bool {
+	return idx.KeyEncoding == orderedIndexKeyEncoding || len(idx.columnNames()) > 1 || idx.hasPrefixes()
+}
+
+func (idx *IndexInfo) componentDelimiter() byte {
+	if idx.KeyEncoding == orderedIndexKeyEncoding {
+		return 0
+	}
+	return ':'
+}
+
+func (idx *IndexInfo) appendComponent(dst []byte, column string, value Value) []byte {
+	encoded := valueToSortableKey(idx.keyValue(column, value))
+	if idx.hexComponents() {
+		dst = hex.AppendEncode(dst, []byte(encoded))
+	} else {
+		dst = append(dst, encoded...)
+	}
+	return append(dst, idx.componentDelimiter())
+}
+
 func encodeRowIndexKey(idx *IndexInfo, row map[string]Value, rowKey []byte) []byte {
-	columns := idx.columnNames()
-	if len(columns) == 1 && !idx.hasPrefixes() {
-		value, ok := row[columns[0]]
+	key := []byte(idx.storagePrefix())
+	for _, column := range idx.columnNames() {
+		value, ok := row[column]
 		if !ok {
 			value = NewNullValue()
 		}
-		return []byte(idx.storagePrefix() + valueToSortableKey(idx.keyValue(columns[0], value)) + ":" + string(rowKey))
+		key = idx.appendComponent(key, column, value)
 	}
-	values, _ := indexValues(columns, row)
-	var b strings.Builder
-	b.WriteString(idx.storagePrefix())
-	for i, value := range values {
-		b.WriteString(hex.EncodeToString([]byte(valueToSortableKey(idx.keyValue(columns[i], value)))))
-		b.WriteByte(':')
-	}
-	b.Write(rowKey)
-	return []byte(b.String())
+	return append(key, rowKey...)
 }
 
 func indexValuePrefix(idx *IndexInfo, value Value) string {
-	encoded := valueToSortableKey(idx.keyValue(idx.columnNames()[0], value))
-	if len(idx.columnNames()) > 1 || idx.hasPrefixes() {
-		encoded = hex.EncodeToString([]byte(encoded))
-	}
-	return idx.storagePrefix() + encoded + ":"
+	return string(idx.appendComponent([]byte(idx.storagePrefix()), idx.columnNames()[0], value))
 }
 
 func indexTuplePrefix(idx *IndexInfo, values []Value) string {
-	if len(values) == 1 {
-		return indexValuePrefix(idx, values[0])
-	}
-	var b strings.Builder
-	b.WriteString(idx.storagePrefix())
+	prefix := []byte(idx.storagePrefix())
 	for i, v := range values {
-		b.WriteString(hex.EncodeToString([]byte(valueToSortableKey(idx.keyValue(idx.columnNames()[i], v)))))
-		b.WriteByte(':')
+		prefix = idx.appendComponent(prefix, idx.columnNames()[i], v)
 	}
-	return b.String()
+	return string(prefix)
 }
 
 // The equality scan has consumed the first component. Skip the remaining
@@ -279,7 +300,7 @@ func indexTuplePrefix(idx *IndexInfo, values []Value) string {
 func indexedRowKey(idx *IndexInfo, key []byte, prefixLength int) []byte {
 	remaining := key[prefixLength:]
 	for i := 1; i < len(idx.columnNames()); i++ {
-		n := bytes.IndexByte(remaining, ':')
+		n := bytes.IndexByte(remaining, idx.componentDelimiter())
 		if n < 0 {
 			return nil
 		}
